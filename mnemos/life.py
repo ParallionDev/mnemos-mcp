@@ -13,7 +13,7 @@ after the agent's own words for the hour, and wakes the agent with
 
 The engine prepares; the agent lives. Nothing here writes words into memory.
 
-Claude Code is the one agent whose hour Mnemos runs, walled in. Every other
+Claude Code and standalone Codex can run native hours. Every other
 agent can have an hour handed to it (``--handoff``): the same prompt, from the
 same words and the same material, printed for the agent to take in its own
 session with its own tools, and recorded like any hour so tomorrow's material
@@ -28,6 +28,7 @@ Mnemos's config names (``read_dirs``), spends what its budget allows
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from . import codex_hour
 from . import portable_flock as fcntl
 import json
 import math
@@ -42,6 +43,7 @@ import sys
 import threading
 
 from .core.engram import _gen_ulid
+from .file_security import atomic_write_text
 from .setup.state import hours_dir
 from .simple_scope import resolve_scope
 from .store.sqlite_store import EngramStore, ReadOnlyEngramStore
@@ -195,6 +197,9 @@ def builtin_refusal(runner: str, kind: str) -> str:
         return f"Mnemos doesn't know an agent called {runner}." + hand
     if harness.key == "claude-code":
         return ""
+    if harness.key == "codex":
+        why = codex_hour.unavailable()
+        return why + hand if why else ""
     built = harness.hours.runner if harness.hours else None
     if built is None:
         return f"Mnemos has no built-in run for {harness.label}." + hand
@@ -214,7 +219,7 @@ def configured_runner(agent_id: str, db_path: str | None = None, *,
     """
     chosen = _life_config().get('runner')
     if isinstance(chosen, str) and chosen.strip():
-        return chosen.strip()
+        return chosen.strip().lower()
     if agent_id == 'codex':
         return 'codex'
     if db_path and Path(db_path).expanduser().is_file():
@@ -270,7 +275,22 @@ def _records(path):
     return records
 
 
-def hour_model(path, scope) -> tuple[str, str]:
+def _recover_codex_hour(hours, records):
+    """Under the per-agent lock, close an hour whose supervising process stopped."""
+    active = hours / "running.json"
+    if not active.is_file():
+        return
+    previous = json.loads(active.read_text(encoding="utf-8"))
+    if not any(row.get("id") == previous["id"] for row in records):
+        previous.update(status="failed", reason="Codex Quiet Hour was interrupted before completion.",
+                        ended_at=datetime.now(timezone.utc).isoformat())
+        with (hours / "hours.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps(previous, ensure_ascii=False) + "\n")
+        records.append(previous)
+    active.unlink()
+
+
+def hour_model(path, scope, runner="claude-code") -> tuple[str, str]:
     """The model whose hour this is, or "" and why no hour can run.
 
     An hour is the agent living, so it is the memory's own mind: its resident,
@@ -279,6 +299,13 @@ def hour_model(path, scope) -> tuple[str, str]:
     waking in it, on its person's plan. A memory that is another kind of
     model's (the hours run Claude Code) has no hour; one with nothing signed
     yet has HOUR_MODEL's. MNEMOS_HOUR_MODEL is the person's own choice."""
+    if runner == "codex":
+        model = hand_off_model(path, scope)
+        if not model:
+            return "", "Choose an exact Codex model with MNEMOS_HOUR_MODEL for this unsigned memory."
+        if not model.startswith(("gpt-", "o1", "o3", "o4")):
+            return "", f"The selected Codex runner cannot run the resident model {model}."
+        return model, ""
     chosen = os.environ.get("MNEMOS_HOUR_MODEL", "").strip()
     if chosen:
         return chosen, ""
@@ -343,7 +370,8 @@ def _said_in_dreams(records) -> set[str]:
     in one dream, and then let go (``_dream_material``)."""
     said: set[str] = set()
     for record in records:
-        if record.get("kind") == "dream" and record.get("store") == "live":
+        if (record.get("kind") == "dream" and record.get("store") == "live"
+                and (record.get("runner") != "codex" or record.get("status") == "done")):
             said.update(i for i in record.get("said") or [] if isinstance(i, str))
     return said
 
@@ -364,7 +392,7 @@ def _words_of(store, engram_id) -> tuple[str, str]:
     return text, kept[:10]
 
 
-def _dream_material(path, since, scope, model, said) -> dict:
+def _dream_material(path, since, scope, model, said, *, local_only=False) -> dict:
     """What a dream is given, read only. What's fading, oldest asked first; what
     keeps coming back; every belief, and those asked whether they still hold;
     what came in since the last dream, newest first; and new memories beside
@@ -402,13 +430,13 @@ def _dream_material(path, since, scope, model, said) -> dict:
             "new": given("impact", DREAM_NEW, newest=True),
             "beliefs": beliefs,
         }
-        material["rhymes"] = _rhymes(store, path, scope, since)
+        material["rhymes"] = _rhymes(store, path, scope, since, local_only=local_only)
         return material
     finally:
         store.close()
 
 
-def _rhymes(store, path, scope, since) -> list[dict]:
+def _rhymes(store, path, scope, since, *, local_only=False) -> list[dict]:
     """New memories beside older ones near them in meaning: for each memory the
     agent kept since the last dream, the newest first, the nearest it kept at
     least RHYME_OLDER before, that no link joins to it already, near enough to
@@ -418,7 +446,7 @@ def _rhymes(store, path, scope, since) -> list[dict]:
     try:
         from .store.embedding_index import EmbeddingIndex
 
-        index = EmbeddingIndex(db_path=str(path), read_only=True)
+        index = EmbeddingIndex(db_path=str(path), read_only=True, **({"provider": "local"} if local_only else {}))
         if not index.available:
             return []
         conn = store._get_conn()
@@ -555,11 +583,11 @@ def _dream_prompt(agent_id, material) -> str:
     return words + "\n\n---\n\n" + "\n\n".join(sections)
 
 
-def _prepare(kind, store, since, scope, model, agent_id, records):
+def _prepare(kind, store, since, scope, model, agent_id, records, *, local_only=False):
     """An hour's prompt, what was waiting for it, why it would skip (``""`` when
     it wouldn't), and the questions a dream is given (``[]`` for the others)."""
     if kind == "dream":
-        material = _dream_material(store, since, scope, model, _said_in_dreams(records))
+        material = _dream_material(store, since, scope, model, _said_in_dreams(records), local_only=local_only)
         waiting = {key: len(material[key]) for key in ("fading", "facts", "returning", "reaffirm", "new", "rhymes")}
         waiting["questions"] = (waiting["fading"] + waiting["facts"] + waiting["returning"]
                                 + waiting["reaffirm"] + waiting["new"])
@@ -886,13 +914,14 @@ def _watch(cmd, studio, env, folder, prompt, max_seconds, max_tokens, hour=HOUR_
     }, seen_model is not None
 
 
-def _answered(store, ids) -> list[str]:
+def _answered(store, ids, hour_id=None) -> list[str]:
     """Which of these questions have an answer now."""
     if not ids:
         return []
     marks = ", ".join("?" for _ in ids)
     return [row[0] for row in store._get_conn().execute(
-        f"SELECT id FROM reflection_queue WHERE id IN ({marks}) AND answered_at IS NOT NULL", list(ids),
+        f"SELECT id FROM reflection_queue WHERE id IN ({marks}) AND answered_at IS NOT NULL"
+        + (" AND hour_id=?" if hour_id else ""), [*ids, hour_id] if hour_id else list(ids),
     ).fetchall()]
 
 
@@ -980,7 +1009,7 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
              dry_run: bool = False, config_dir: str | None = None, store_copy: bool = False,
              max_minutes: float | None = None, max_tokens: int | None = None,
              max_seconds: float | None = None, out=sys.stdout,
-             handoff: bool = False, runner: str = "claude-code") -> dict:
+             handoff: bool = False, runner: str | None = None) -> dict:
     started_at = datetime.now(timezone.utc).isoformat()
     resolved = resolve_scope(db_path=db_path, agent_id=agent_id, person_id=person_id,
                              project_scope=project_scope)
@@ -992,12 +1021,25 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
     if handoff:
         return _hand_off(kind, resolved=resolved, scope=scope, live=live, hours=hours,
                          dry_run=dry_run, out=out)
+    runner = (runner or configured_runner(resolved.agent_id, str(live), person_id=resolved.person_id,
+                                          project_scope=resolved.project_scope)).strip().lower()
     refusal = builtin_refusal(runner, kind)
     if refusal:
         return {"kind": kind, "id": "", "status": "failed", "reason": refusal}
     max_seconds, max_tokens, unbudgeted = budget(
         kind, max_minutes=max_minutes, max_tokens=max_tokens, max_seconds=max_seconds,
     )
+    codex = runner == "codex"
+    if codex:
+        from .setup.state import mnemos_command
+
+        binary = codex_hour.executable()
+        mnemos_bin = os.environ.get("MNEMOS_LIFE_MNEMOS_BIN") or mnemos_command()
+    else:
+        binary = os.environ.get("MNEMOS_CLAUDE_BIN") or shutil.which("claude")
+        mnemos_bin = os.environ.get("MNEMOS_LIFE_MNEMOS_BIN") or shutil.which("mnemos")
+    missing = (f"The {'codex' if codex else 'claude'} command wasn't found." if not binary else
+               "The mnemos command wasn't found." if not mnemos_bin else "")
     if dry_run:
         if unbudgeted:
             return {"status": "failed", "reason": unbudgeted}
@@ -1005,30 +1047,32 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
             return {"status": "failed", "reason": f"There is no memory store at {live}."}
         records = _records(records_path)
         since = since_for(kind, records)
-        model, why = hour_model(live, scope)
+        model, why = hour_model(live, scope, runner)
         prompt, waiting, skip, said = _prepare(kind, live, since, scope, model or HOUR_MODEL,
-                                               resolved.agent_id, records)
+                                               resolved.agent_id, records, local_only=codex)
         skip = why or skip
-        claude_bin = os.environ.get("MNEMOS_CLAUDE_BIN") or shutil.which("claude")
-        mnemos_bin = os.environ.get("MNEMOS_LIFE_MNEMOS_BIN") or shutil.which("mnemos")
-        if not claude_bin or not mnemos_bin:
-            return {"status": "failed", "reason": "The claude command wasn't found." if not claude_bin else "The mnemos command wasn't found."}
+        if missing:
+            return {"status": "failed", "reason": missing}
         folder = hours / "dry-run"
         store = folder / "store.db" if store_copy else live
-        mcp, settings, cmd = _files_and_command(kind, "dry-run", folder, store, scope, claude_bin, mnemos_bin,
-                                                model or HOUR_MODEL)
+        if codex:
+            cmd = codex_hour.command(kind, "dry-run", folder, store, scope, binary, mnemos_bin, model)
+        else:
+            mcp, settings, cmd = _files_and_command(kind, "dry-run", folder, store, scope, binary,
+                                                    mnemos_bin, model or HOUR_MODEL)
         print(f"Dry run · {kind} hour · nothing will run", file=out)
         print(f"Model: {model or '(none: ' + why + ')'}", file=out)
         print(f"Store: {live} ({'a copy would be used' if store_copy else 'live'})", file=out)
         print(f"Since: {_minute(since)}", file=out)
         if skip:
             print("The hour would skip: " + skip, file=out)
-        for path in _studio_settings(studio_dir(resolved.agent_id)):
+        for path in ([] if codex else _studio_settings(studio_dir(resolved.agent_id))):
             print(f"Set aside before the hour, into its folder: {path}", file=out)
         print("\n── prompt (stdin) ──\n" + prompt, file=out)
         print("\n── command ──\n" + shlex.join(cmd), file=out)
-        print("\n── mcp.json ──\n" + json.dumps(mcp, indent=2), file=out)
-        print("\n── settings.json ──\n" + json.dumps(settings, indent=2), file=out)
+        if not codex:
+            print("\n── mcp.json ──\n" + json.dumps(mcp, indent=2), file=out)
+            print("\n── settings.json ──\n" + json.dumps(settings, indent=2), file=out)
         return {"dry_run": True, "kind": kind, "skip": skip, "prompt": prompt, "waiting": waiting}
 
     hour_id = _gen_ulid()
@@ -1039,6 +1083,8 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
         "store": "copy" if store_copy else "live", "session_id": "", "since": "",
         "waiting": {"handoffs": 0, "captures": 0, "questions": 0}, "discarded_ids": [],
     }
+    if codex:
+        record["runner"] = "codex"
     if store_copy:
         record["live_store_untouched"] = None
     hours.mkdir(parents=True, exist_ok=True)
@@ -1054,6 +1100,7 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
                 record.update(status="skipped", reason="Another hour is running.")
                 return record
             records = _records(records_path)
+            _recover_codex_hour(hours, records)
             since = since_for(kind, records)
             record["since"] = since
             if unbudgeted:
@@ -1063,7 +1110,7 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
                 record.update(status="failed", reason=f"There is no memory store at {live}.")
                 return record
             if store_copy:
-                folder.mkdir()
+                folder.mkdir(mode=0o700)
                 store = folder / "store.db"
                 src = sqlite3.connect(f"file:{live}?mode=ro", uri=True)
                 dst = sqlite3.connect(store)
@@ -1076,39 +1123,39 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
                 if integrity != "ok":
                     record.update(status="failed", reason="The store copy failed its integrity check.")
                     return record
-            model, why = hour_model(store, scope)
+            model, why = hour_model(store, scope, runner)
             if not model:
                 record.update(status="skipped", reason=why)
                 return record
-            record["model"] = model
-            prompt, waiting, skip, said = _prepare(kind, store, since, scope, model, resolved.agent_id, records)
+            if not codex:
+                record["model"] = model
+            prompt, waiting, skip, said = _prepare(kind, store, since, scope, model, resolved.agent_id, records, local_only=codex)
             record["waiting"] = waiting
             if kind == "dream":
                 record["said"] = said
             if skip:
                 record.update(status="skipped", reason=skip)
                 return record
-            claude_bin = os.environ.get("MNEMOS_CLAUDE_BIN") or shutil.which("claude")
-            mnemos_bin = os.environ.get("MNEMOS_LIFE_MNEMOS_BIN") or shutil.which("mnemos")
-            if not claude_bin or not mnemos_bin:
-                record.update(status="failed", reason="The claude command wasn't found." if not claude_bin else "The mnemos command wasn't found.")
+            if missing:
+                record.update(status="failed", reason=missing)
                 return record
-            folder.mkdir(exist_ok=True)
-            mcp, settings, cmd = _files_and_command(kind, hour_id, folder, store, scope, claude_bin, mnemos_bin, model)
+            folder.mkdir(mode=0o700, exist_ok=True)
             (folder / "prompt.md").write_text(prompt, encoding="utf-8")
-            (folder / "mcp.json").write_text(json.dumps(mcp, indent=2), encoding="utf-8")
-            (folder / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
-            studio = studio_dir(resolved.agent_id)
-            (studio / "worktrees").mkdir(parents=True, exist_ok=True)
-            # Nothing in the studio configures Claude Code for this hour, and
-            # the record says what was moved aside, one path at a time: a move
-            # that fails ends the hour before Claude starts.
-            for path in _set_aside(studio, folder):
-                record.setdefault("set_aside", []).append(path)
-            env = dict(os.environ)
-            env["MNEMOS_HOUR_ID"] = hour_id
-            if config_dir is not None:
-                env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+            if not codex:
+                mcp, settings, cmd = _files_and_command(kind, hour_id, folder, store, scope, binary, mnemos_bin, model)
+                (folder / "mcp.json").write_text(json.dumps(mcp, indent=2), encoding="utf-8")
+                (folder / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
+                studio = studio_dir(resolved.agent_id)
+                (studio / "worktrees").mkdir(parents=True, exist_ok=True)
+                # Nothing in the studio configures Claude Code for this hour, and
+                # the record says what was moved aside, one path at a time: a move
+                # that fails ends the hour before Claude starts.
+                for path in _set_aside(studio, folder):
+                    record.setdefault("set_aside", []).append(path)
+                env = dict(os.environ)
+                env["MNEMOS_HOUR_ID"] = hour_id
+                if config_dir is not None:
+                    env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
             # An hour is the agent living: the day counts on its own clock, in
             # the store the hour uses.
             try:
@@ -1119,7 +1166,13 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
                     marker.close()
             except Exception:
                 pass
-            outcome, guarded = _watch(cmd, studio, env, folder, prompt, max_seconds, max_tokens, model)
+            if codex:
+                atomic_write_text(hours / "running.json", json.dumps(dict(record, status="running")))
+                outcome = codex_hour.run(kind, hour_id, folder, store, scope, binary, mnemos_bin,
+                                         model, prompt, max_seconds, max_tokens)
+                guarded = False
+            else:
+                outcome, guarded = _watch(cmd, studio, env, folder, prompt, max_seconds, max_tokens, model)
             launched = True
             record.update(outcome)
             if guarded:
@@ -1133,9 +1186,12 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
                 try:
                     record.update(reader.hour_rows(hour_id, **scope))
                     if kind == "dream":
-                        record["answered"] = _answered(reader, said)
+                        record["answered"] = _answered(reader, said, hour_id if codex else None)
                 finally:
                     reader.close()
+            return record
+        except KeyboardInterrupt:
+            record.update(status="failed", reason="Quiet Hour cancelled.")
             return record
         except Exception as exc:
             record.update(status="failed", reason=(
@@ -1162,4 +1218,6 @@ def run_hour(kind: str, *, db_path: str | None = None, agent_id: str | None = No
             with records_path.open("a", encoding="utf-8") as output:
                 output.write(json.dumps(record, ensure_ascii=False) + "\n")
             if locked:
+                if codex:
+                    (hours / "running.json").unlink(missing_ok=True)
                 fcntl.flock(lock, fcntl.LOCK_UN)

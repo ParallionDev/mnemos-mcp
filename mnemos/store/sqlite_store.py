@@ -40,7 +40,8 @@ from ..core.identity import AgentIdentity
 # and notes, the agent's journal and the notes between the agent and the
 # person (see JOURNAL_WRITTEN and NOTE_KINDS). v18: lived_days, the days the
 # agent lived (see consolidation/lived.py).
-SCHEMA_VERSION = 19
+# v20 links reflection answers to the hour and model that wrote them.
+SCHEMA_VERSION = 20
 
 # The lowest maintenance code version still allowed to maintain this store,
 # raised by each newer version that opens it (see mnemos/code_version.py).
@@ -375,7 +376,11 @@ _RECONCILABLE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("author_model", "author_model TEXT NOT NULL DEFAULT ''"),
         ("author_session", "author_session TEXT NOT NULL DEFAULT ''"),
     ],
-    "reflection_queue": [("for_model", "for_model TEXT NOT NULL DEFAULT ''")],
+    "reflection_queue": [
+        ("for_model", "for_model TEXT NOT NULL DEFAULT ''"),
+        ("hour_id", "hour_id TEXT NOT NULL DEFAULT ''"),
+        ("answer_model", "answer_model TEXT NOT NULL DEFAULT ''"),
+    ],
     "consolidation_log": [
         ("agent_id", "agent_id TEXT"),
         ("person_id", "person_id TEXT"),
@@ -446,7 +451,9 @@ _REFLECTION_QUEUE_TABLE = """CREATE TABLE IF NOT EXISTS reflection_queue (
     expires_at TEXT,
     answered_at TEXT,
     answer TEXT,
-    for_model TEXT NOT NULL DEFAULT ''
+    for_model TEXT NOT NULL DEFAULT '',
+    hour_id TEXT NOT NULL DEFAULT '',
+    answer_model TEXT NOT NULL DEFAULT ''
 )"""
 _REFLECTION_QUEUE_COLUMNS = (
     "id, agent_id, person_id, project_scope, kind, target_id, prompt, excerpt, "
@@ -1281,10 +1288,10 @@ class EngramStore:
                 conn.execute("ALTER TABLE reflection_queue RENAME TO reflection_queue_old")
                 conn.execute(_REFLECTION_QUEUE_TABLE)
                 columns = _REFLECTION_QUEUE_COLUMNS
-                if "for_model" in {
-                    row[1] for row in conn.execute("PRAGMA table_info(reflection_queue_old)")
-                }:
-                    columns += ", for_model"
+                existing = {row[1] for row in conn.execute("PRAGMA table_info(reflection_queue_old)")}
+                for name in ("for_model", "hour_id", "answer_model"):
+                    if name in existing:
+                        columns += ", " + name
                 conn.execute(
                     f"INSERT INTO reflection_queue ({columns}) "
                     f"SELECT {columns} FROM reflection_queue_old"
@@ -4916,6 +4923,8 @@ class EngramStore:
         person_id: str = "user",
         project_scope: str = "global",
         reflection_id: str | None = None,
+        hour_id: str = "",
+        answer_model: str = "",
     ) -> dict[str, Any] | None:
         """Record the agent's answer. Returns the item, or None if not pending.
 
@@ -4940,10 +4949,13 @@ class EngramStore:
         if row is None:
             return None
         with self.transaction() as conn:
-            conn.execute(
-                "UPDATE reflection_queue SET answered_at = ?, answer = ? WHERE id = ?",
-                (datetime.now(timezone.utc).isoformat(), answer, row["id"]),
+            changed = conn.execute(
+                "UPDATE reflection_queue SET answered_at=?, answer=?, hour_id=?, answer_model=? "
+                "WHERE id=? AND answered_at IS NULL",
+                (datetime.now(timezone.utc).isoformat(), answer, hour_id, answer_model, row["id"]),
             )
+            if not changed.rowcount:
+                return None
         return dict(row)
 
     def pending_reflection_for(

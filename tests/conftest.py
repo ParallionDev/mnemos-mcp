@@ -83,10 +83,12 @@ def _isolate_mnemos_env(monkeypatch, tmp_path_factory):
         # A host app's budget for the one hour it runs: from a developer's
         # shell, every hour in the suite would have it.
         "MNEMOS_HOUR_MINUTES", "MNEMOS_HOUR_TOKEN_CEILING",
-        "MNEMOS_HOUR_MODEL", "MNEMOS_CLAUDE_BIN", "MNEMOS_LIFE_MNEMOS_BIN",
+        "MNEMOS_HOUR_MODEL", "MNEMOS_CODEX_BIN", "MNEMOS_CODEX_HOUR_GATE", "MNEMOS_CLAUDE_BIN", "MNEMOS_LIFE_MNEMOS_BIN",
         "MNEMOS_SHARED_MEMORY",
     ):
         monkeypatch.delenv(var, raising=False)
+    # An ordinary regression test must never spend the developer's Codex login.
+    monkeypatch.setenv("MNEMOS_CODEX_BIN", str(home / "unavailable-codex"))
     monkeypatch.setenv("MNEMOS_DISABLE_DOTENV", "1")
     # Automatic maintenance runs in the call that asks for it, as it did before
     # it moved to a background process: the suite checks what a cycle did right

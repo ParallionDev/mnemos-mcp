@@ -106,7 +106,9 @@ Mnemos still works, but recall matches words only.
 
 It runs on macOS, Linux and Windows. Windows schedules upkeep through Task
 Scheduler, headlessly while your account is logged in. Native Quiet Hours
-still require a supported runner; unattended Codex hours remain unavailable.
+support Claude Code and standalone Codex CLI 0.171.0. Run a single Codex hour
+with `mnemos life --hour mine --runner codex`. On an unsigned memory, set
+`MNEMOS_HOUR_MODEL` to an exact model ID in your Codex catalog.
 [The guide][guide] has every setup, and what each one turns on.
 
 ## What it does

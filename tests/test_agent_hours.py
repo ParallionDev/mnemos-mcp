@@ -207,7 +207,7 @@ def test_no_hours_removes_them_and_keeps_that_choice(agents, key):
     assert state.hours_choice(key) == "no"
 
 
-@pytest.mark.parametrize("key", ["codex", "grok", "gemini"])
+@pytest.mark.parametrize("key", ["grok", "gemini"])
 def test_an_agent_with_no_scheduler_gets_none_and_is_told_to_ask_for_an_hour(agents, capsys, key):
     jobs, log = agents
 
@@ -273,7 +273,7 @@ def test_openclaw_is_asked_the_same_in_its_own_words(agents, tmp_path):
     assert "Anthropic" not in text
 
 
-@pytest.mark.parametrize("key,vendor", [("codex", "OpenAI"), ("grok", "xAI"), ("gemini", "Google")])
+@pytest.mark.parametrize("key,vendor", [("grok", "xAI"), ("gemini", "Google")])
 def test_an_agent_that_cannot_schedule_says_who_sees_an_hour_and_offers_the_hand_off(agents, tmp_path, key, vendor):
     text = _first_session(key, key, tmp_path / f"{key}.db")
 

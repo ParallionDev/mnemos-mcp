@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import logging
 import signal
 import sys
@@ -183,6 +184,10 @@ def _close_page() -> None:
 
 def _get_runtime() -> MnemosRuntime:
     global _runtime
+    if gate := os.environ.get("MNEMOS_CODEX_HOUR_GATE"):
+        from .codex_hour import verified_model
+
+        verified_model(gate)
     with _runtime_lock:
         if _runtime is None:
             _runtime = MnemosRuntime(**_runtime_kwargs)
@@ -830,6 +835,19 @@ def start_cue_answerer() -> Any:
         return None
 
 
+def _hour_server(kind: str) -> FastMCP:
+    """Enforce the hour allowlist on the server as well as in the Codex client."""
+    from .codex_hour import TOOLS
+
+    allowed = TOOLS[kind]
+    server = FastMCP("mnemos", instructions="Use the memory tools available for this quiet hour.")
+    register_simple_tools(server)
+    for name in SIMPLE_TOOL_NAMES:
+        if name not in allowed:
+            server.remove_tool(name)
+    return server
+
+
 def run_simple_server(
     *,
     db_path: str | None = None,
@@ -845,8 +863,13 @@ def run_simple_server(
         person_id=person_id,
         project_scope=project_scope,
     )
-    answerer = start_cue_answerer()
-    start_warm_up()
+    server = simple_mcp
+    answerer = None
+    if os.environ.get("MNEMOS_CODEX_HOUR_GATE"):
+        server = _hour_server(os.environ["MNEMOS_CODEX_HOUR_KIND"])
+    else:
+        answerer = start_cue_answerer()
+        start_warm_up()
 
     def _shutdown(signum, frame):
         logger.info("Shutting down Mnemos simple MCP server...")
@@ -859,5 +882,5 @@ def run_simple_server(
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    logger.info("Mnemos simple MCP server starting with tools: %s", ", ".join(SIMPLE_TOOL_NAMES))
-    simple_mcp.run()
+    logger.info("Starting Mnemos simple MCP server")
+    server.run()

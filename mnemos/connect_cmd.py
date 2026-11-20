@@ -138,7 +138,7 @@ def _status_lines(h: hs.Harness, st: cn.Status) -> list[str]:
 
 
 def _hours_status(h: hs.Harness, st: cn.Status) -> str:
-    if h.key == "claude-code":
+    if h.key in ("claude-code", "codex"):
         return "on" if state.quiet_hours_on(st.agent_id) else "off or never asked"
     if h.hours is None:
         return f"none: Mnemos has not been tried with {h.label}'s own scheduler"
@@ -221,8 +221,9 @@ def _one(h: hs.Harness, args: argparse.Namespace) -> int:
         _say()
 
     if getattr(args, "hours", False) and not (h.hours is not None and ah.AGENTS.get(h.key)):
-        if h.key == "claude-code":
-            _say("Claude Code's quiet hours are set with: mnemos daemon install --hours --write")
+        if h.key in ("claude-code", "codex"):
+            _say(f"To schedule {h.label} quiet hours: mnemos --agent-id {st.agent_id} daemon install "
+                 f"--runner {h.key} --hours --write")
         else:
             _say(f"--hours: nothing to schedule for {h.label}. " + _hours_gaps(h)[0])
         _say()
@@ -307,6 +308,8 @@ def _hours_gaps(h: hs.Harness) -> list[str]:
             + (" Hermes fires its jobs only while its gateway runs (hermes gateway install)."
                if h.key == "hermes" else "")
         ]
+    if h.key == "codex":
+        return [f"{h.hours.cost} Run one with mnemos life --hour mine --runner codex."]
     why = h.hours.runner.why if h.hours.runner else ""
     return [
         f"Quiet hours don't run by themselves for {h.label}: it has no scheduler Mnemos uses, and "

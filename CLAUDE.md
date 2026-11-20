@@ -171,20 +171,19 @@ an MCP server's cwd belongs to whichever client spawned it.
 Storage is local SQLite, one file per agent by default
 (`~/.mnemos/<agent>.db`). Nothing leaves the machine unless a provider is
 configured, or the quiet hours are on: then the agent thinks over its memory
-through the person's own Claude Code, or, for another agent, in its own session
-when an hour is handed to it (`mnemos life --handoff`) or its own cron wakes it
-(`mnemos connect hermes|openclaw --hours`). Mnemos runs a quiet hour only for
-Claude Code, walled in (`mnemos/life.py`); every other agent's flags failed or
-were not shown to wall a run in (`Runner` in `mnemos/setup/harnesses.py`)
-(`docs/privacy-security.md`, "Quiet Hours").
+through the person's own Claude Code or Codex CLI, or in another agent's own
+session when an hour is handed to it (`mnemos life --handoff`) or its cron
+wakes it (`mnemos connect hermes|openclaw --hours`). See
+`docs/privacy-security.md` for the limits of each runner.
 
 Native scheduling supports launchd, systemd, cron and Windows Task Scheduler.
 Windows tasks are headless, per-user and least privilege, and require a logged
 in account. `portable_flock.py` keeps native hour records mutually exclusive
-without Unix-only imports. Codex remains fail-closed: the inspected client did
-not establish a Mnemos-only tool boundary. Runner selection must preserve a
-Codex/GPT memory's identity rather than substituting Claude, and a handoff must
-never appear as executed Quiet Hours in the companion.
+without Unix-only imports. Codex CLI 0.171.0 runs all three hours through
+`codex_hour.py` inside the existing `life.run_hour` lifecycle. The native
+rollout verifies the actual thread, model and capabilities before its MCP
+server opens the store. Preserve the Codex/GPT memory's identity, the hour ID
+on writes, and the distinction between a handoff and an executed hour.
 
 ---
 

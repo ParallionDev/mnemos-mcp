@@ -366,6 +366,14 @@ class _Reading:
 
 
 def _blocks(event: dict) -> list[dict]:
+    if event.get("type") == "item.completed":
+        item = event.get("item") or {}
+        if item.get("type") == "mcp_tool_call":
+            if item.get("status") == "failed" or item.get("error"):
+                return []
+            return [{"type": "tool_use", "id": item.get("id"), "name": item.get("tool"),
+                     "input": item.get("arguments")},
+                    {"type": "tool_result", "tool_use_id": item.get("id"), "content": item.get("result")}]
     message = event.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
@@ -394,6 +402,10 @@ def _last_words(events: list[dict]) -> str:
     for event in events:
         if event.get("type") == "result" and isinstance(event.get("result"), str):
             said = event["result"]
+        elif event.get("type") == "item.completed":
+            item = event.get("item") or {}
+            if item.get("type") == "agent_message":
+                said = item.get("text") or ""
     return said
 
 
@@ -587,10 +599,11 @@ class Exporter:
         """Every quiet hour, newest first, from the hours' own record."""
         root = self.hours_dir
         record_path = root / "hours.jsonl" if root else None
-        if record_path is None or not record_path.is_file():
+        if root is None:
             return []
         records = []
-        for line in record_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        lines = record_path.read_text(encoding="utf-8", errors="replace").splitlines() if record_path.is_file() else []
+        for line in lines:
             if not line.strip():
                 continue
             try:
@@ -599,6 +612,13 @@ class Exporter:
                 continue
             if isinstance(record, dict) and HOUR_ID.fullmatch(str(record.get("id") or "")):
                 records.append(record)
+        try:
+            active = json.loads((root / "running.json").read_text(encoding="utf-8"))
+            if (active.get("status") == "running" and HOUR_ID.fullmatch(active.get("id", ""))
+                    and not any(r["id"] == active["id"] for r in records)):
+                records.append(active)
+        except (FileNotFoundError, ValueError):
+            pass
         out = []
         for r in reversed(records):
             folder = root / r["id"]
@@ -814,9 +834,7 @@ class Exporter:
         runner = life.configured_runner(self.scope.agent_id, str(self.db),
                                        person_id=self.scope.person_id, project_scope=self.scope.project_scope)
         why = life.builtin_refusal(runner, 'mine')
-        message = ('Codex Quiet Hours are unavailable: this client has no verified Mnemos-only tool boundary.'
-                   if why and runner == 'codex' else why)
-        return {'runner': runner, 'available': not bool(why), 'reason': why, 'message': message}
+        return {'runner': runner, 'available': not bool(why), 'reason': why, 'message': why}
 
 
 # ── What came to mind just now ──

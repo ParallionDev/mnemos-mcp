@@ -119,7 +119,7 @@ they are and what they cost. They go on unless you say no, and never before
 you've been told. Your answer is kept in `~/.mnemos/hours/<agent>/choice.json`,
 so you're asked once. An app that runs Mnemos for you may keep them on.
 
-**How.** Each hour runs your own Claude Code on its own (`claude -p`), on your
+**Claude Code.** Each Claude hour runs your own Claude Code on its own (`claude -p`), on your
 Claude plan. It loads none of your own Claude Code settings or hooks: only the
 hour's own, with Mnemos as its one MCP server. Claude Code settings left in
 the agent's studio are moved aside, into the hour's record, before each hour
@@ -157,9 +157,22 @@ runs nothing.
 **To turn them off:** `mnemos daemon uninstall --hours --write`, or the app's
 own setting when an app runs Mnemos for you.
 
-**Other agents.** Mnemos runs no hour for any agent but Claude Code, because
-none of the others' flags could be shown to limit a run to Mnemos's tools. An
-hour can be handed to an agent instead (`mnemos life --hour mine --handoff`):
+**Codex.** Native Mine, Ours and Dream use standalone Codex CLI 0.171.0 with your
+ChatGPT login. The selected model, the prepared prompt and the results of its
+memory calls go to OpenAI. Codex keeps its native session transcript under
+`CODEX_HOME/sessions`. Mnemos reads only the current thread's transcript to
+check the provider, model, tool inventory and cumulative token usage. The token
+limit is checked when the CLI reports usage, so the last response can exceed
+the budget. An interrupted or over-budget hour is recorded as failed.
+
+The runner uses a private working directory, read-only sandbox, disabled
+shell, file-editing, hooks, web search, apps, browsers, plugins and delegation.
+Recall, capture and journal are available in each hour. Mine and Dream can
+reflect. Ours can leave a note. The CLI also advertises MCP resource helpers
+(the scoped server has no resources) and a user-input helper unavailable in
+headless execution. Other CLI versions require a fresh tool-surface check.
+
+**Handed-off hours.** An hour can be handed to an agent instead (`mnemos life --hour mine --handoff`):
 Mnemos prints the same prompt, records the hour in `~/.mnemos/hours/<agent>/`,
 and runs nothing and writes nothing into the memory. The agent takes the hour in
 its own session, so the prompt (the agent's words for the hour, short excerpts of
@@ -168,20 +181,11 @@ where that session goes:
 
 | Agent | What an hour handed to it sends | Where | Runs by itself? |
 |---|---|---|---|
-| Codex | the prompt and what the agent recalls and writes, in its session | OpenAI | no |
+| Codex | the prompt and what the agent recalls and writes, in its session | OpenAI | with the supported native runner |
 | Grok | the same | xAI | no |
 | Gemini CLI | the same | Google | no |
 | Hermes | the same, in a session its own cron starts | the provider Hermes is set to use | only if you ran `connect hermes --hours --write` |
 | OpenClaw | the same, in a turn its own cron starts | the provider OpenClaw is set to use | only if you ran `connect openclaw --hours --write` |
-
-Codex `0.166.0-alpha.6` was inspected with ChatGPT authentication available.
-Its diagnostic prompt still advertised patching and delegation with shell and
-other features disabled. This has not verified that those tools can execute,
-but it also provides no verified Mnemos-only boundary. Mnemos refuses native
-Codex execution and scheduling, preserves the runner choice for GPT memories,
-and does not substitute another model. No Codex model request was made during
-this inspection. A handoff is recorded and displayed separately from an
-executed hour; it proves neither model execution nor a signed memory write.
 
 Such an hour is not walled in the way Claude Code's is: the agent has its usual
 tools, and the prompt asks it to keep to what the hour is for (a dream: no

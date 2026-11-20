@@ -351,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Print the hour's prompt for the agent to take in its own session, "
                              "run nothing, and record the hour. Needs no claude; works for any agent")
     p_life.add_argument("--runner", default=None, metavar="AGENT",
-                        help="Whose command runs the hour built in. Only claude-code does; "
+                        help="Run the hour with claude-code or codex; "
                              "any other agent has the hour handed to it (--handoff)")
 
     # ── notes ──
@@ -1331,7 +1331,18 @@ def _blueprint(
     runner = getattr(args, 'runner', None) or life.configured_runner(
         scope.agent_id, scope.db_path, person_id=scope.person_id, project_scope=scope.project_scope)
     refusal = life.builtin_refusal(runner, 'mine')
-    if hours:
+    jobs = scheduler.hour_jobs(mine_at=mine_at, ours_at=ours_at, dream_at=dream_at)
+    if runner == "codex" and hours and not refusal:
+        from dataclasses import replace
+        from . import codex_hour
+
+        hour_env = {"MNEMOS_CODEX_BIN": codex_hour.executable(),
+                    "MNEMOS_LIFE_MNEMOS_BIN": mnemos_command}
+        for key in ("CODEX_HOME", "MNEMOS_HOUR_MODEL"):
+            if os.environ.get(key):
+                hour_env[key] = os.environ[key]
+        jobs = [replace(job, args=(*job.args, "--runner", "codex")) for job in jobs]
+    elif hours:
         claude = scheduler.find_claude() if not refusal else None
         if claude:
             hour_env = scheduler.hour_environment(
@@ -1343,7 +1354,7 @@ def _blueprint(
         agent_id=scope.agent_id,
         mnemos_command=mnemos_command,
         scope_args=_scope_args(args),
-        hours=scheduler.hour_jobs(mine_at=mine_at, ours_at=ours_at, dream_at=dream_at),
+        hours=jobs,
         hour_env=hour_env,
     )
     blueprint['runner'] = runner
@@ -1398,7 +1409,10 @@ def _daemon_install(blueprint: dict, *, write: bool, hours: bool = False) -> int
     if no_claude:
         print(f"\n  The quiet hours are not scheduled: {blueprint.get('hours_unavailable') or _NO_CLAUDE}.")
     elif hours:
-        print(f"\n  Quiet hours give the agent {QUIET_HOURS}.")
+        if blueprint.get("runner") == "codex":
+            print("\n  Quiet hours use the selected Codex model on your ChatGPT plan.")
+        else:
+            print(f"\n  Quiet hours give the agent {QUIET_HOURS}.")
         for entry in blueprint["hours"]:
             _print_job(entry)
         entries += blueprint["hours"]
@@ -2832,14 +2846,10 @@ def _cmd_life(args: argparse.Namespace) -> int:
         key: getattr(args, key, None)
         for key in ("db_path", "agent_id", "person_id", "project_scope")
     }
-    selected_scope = resolve_scope(**scope_args)
-    runner = args.runner or life.configured_runner(
-        selected_scope.agent_id, selected_scope.db_path,
-        person_id=selected_scope.person_id, project_scope=selected_scope.project_scope)
     record = life.run_hour(
         args.hour, **scope_args, dry_run=args.dry_run, config_dir=args.config_dir,
         store_copy=args.store_copy, max_minutes=args.max_minutes, max_tokens=args.max_tokens,
-        handoff=args.handoff, runner=runner,
+        handoff=args.handoff, runner=args.runner,
     )
     if record.get("status") == "failed" and (args.dry_run or not record.get("id")):
         print(record["reason"], file=sys.stderr)

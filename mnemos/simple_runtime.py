@@ -3035,6 +3035,9 @@ class MnemosRuntime:
                 f"- Quiet hours aren't offered for {harness.label}: nothing is scheduled for it "
                 "and I haven't been tried with a scheduler of its own there. Don't offer them."
             )
+        if harness.key == "codex":
+            command = state.command_line(agent_id, db_path, "life", "--hour", "mine", "--runner", "codex")
+            return "", f"- {hours.cost} To run an hour when asked, use `{command}` (or --hour ours or dream)."
         if hours.scheduler:
             choice = state.hours_choice(agent_id)
 
@@ -3706,6 +3709,7 @@ class MnemosRuntime:
                 ).fetchall():
                     self._store.answer_reflection(
                         waiting["target_id"], answer, reflection_id=waiting["id"],
+                        hour_id=current_hour(), answer_model=author,
                         agent_id=scope["agent_id"], person_id=waiting["person_id"],
                         project_scope=waiting["project_scope"],
                     )
@@ -3718,11 +3722,11 @@ class MnemosRuntime:
         # kind this code does not know.
         older = self._older_than_store() is not None
         if retired and not older:
-            return self._close_retired_question(ask, answer)
+            return self._close_retired_question(ask, answer, author)
         if kind not in _ANSWERED_BY_WORDS and (older or allowed is None):
             return self._keep_answer_open(ask, answer, decided, author=author)
         if kind not in _ANSWERED_BY_WORDS and decided in ("", "not_now"):
-            self._keep_on_question(ask, answer)
+            self._keep_on_question(ask, answer, author)
             if decided:
                 return "Left open for later. Your words are kept on the question."
             return (
@@ -3748,7 +3752,7 @@ class MnemosRuntime:
         transaction."""
         assert self._store is not None
         item = self._store.answer_reflection(
-            target, answer, reflection_id=ask["id"], **scope
+            target, answer, reflection_id=ask["id"], hour_id=current_hour(), answer_model=author, **scope
         )
         if item is None:
             return (
@@ -3888,7 +3892,7 @@ class MnemosRuntime:
             self._traced_write(memory_id)
         return f"Let go: no longer true. It's archived, never deleted.\n  Memory: {words}"
 
-    def _keep_on_question(self, ask: dict[str, Any], answer: str) -> None:
+    def _keep_on_question(self, ask: dict[str, Any], answer: str, author: str = "") -> None:
         """Keep the agent's words on a question that stays open.
 
         The words sit on the ask as its answer so far. It stays pending, its
@@ -3897,8 +3901,8 @@ class MnemosRuntime:
         assert self._store is not None
         with self._store.transaction() as conn:
             conn.execute(
-                "UPDATE reflection_queue SET answer = ? WHERE id = ? AND answered_at IS NULL",
-                (answer, ask["id"]),
+                "UPDATE reflection_queue SET answer=?, hour_id=?, answer_model=? WHERE id=? AND answered_at IS NULL",
+                (answer, current_hour(), author, ask["id"]),
             )
 
     def _keep_answer_open(
@@ -4021,13 +4025,13 @@ class MnemosRuntime:
             "with your words, in its history."
         )
 
-    def _close_retired_question(self, ask: dict[str, Any], answer: str) -> str:
+    def _close_retired_question(self, ask: dict[str, Any], answer: str, author: str) -> str:
         """Close a waiting question of a kind no longer asked, with the
         agent's words on it, so they stay as its history. Nothing else
         changes: no link is made or removed, and no memory is touched."""
         assert self._store is not None
         self._store.answer_reflection(
-            ask["target_id"], answer, reflection_id=ask["id"],
+            ask["target_id"], answer, reflection_id=ask["id"], hour_id=current_hour(), answer_model=author,
             agent_id=ask["agent_id"], person_id=ask["person_id"],
             project_scope=ask["project_scope"],
         )

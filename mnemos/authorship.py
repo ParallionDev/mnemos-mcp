@@ -320,6 +320,10 @@ def resolve_author_model(
     the harness. ``""`` when none of them says; never a guess."""
 
     env = os.environ if environ is None else environ
+    if env.get("MNEMOS_HOUR_ID") and env.get("MNEMOS_CODEX_HOUR_GATE"):
+        from .codex_hour import verified_model
+
+        return verified_model(env["MNEMOS_CODEX_HOUR_GATE"])
     return (
         clean_model_id(signed_as)
         or clean_model_id(env.get("MNEMOS_AGENT_MODEL", ""))

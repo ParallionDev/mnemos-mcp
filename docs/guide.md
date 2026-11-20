@@ -71,14 +71,13 @@ belief is ever proposed. To add it later, run
 Twelve tools. Local SQLite. No account, no API key, no service of its own.
 Nothing leaves your machine that you haven't been told about: a model provider,
 Gemini embeddings and the cue's judge only if you turn them on, and the quiet
-hours unless you say no, which think over the memory through your own Claude
-Code, so what the agent reads in its hour goes to Anthropic
+hours when enabled. Claude Code sends the hour material to Anthropic, and
+Codex sends it to OpenAI
 ([each one, and how to turn it off](privacy-security.md)).
 
 Mnemos runs on macOS, Linux and Windows. Windows uses Task Scheduler for
 headless upkeep while your account is logged in. Native Quiet Hours need a
-supported runner; Codex execution remains unavailable until its tool boundary
-can be verified.
+supported runner. Standalone Codex CLI 0.171.0 supports all three hours.
 
 ---
 
@@ -287,13 +286,12 @@ Where an agent cannot be woken by a hook, it wakes itself: the server's
 instructions have it call `mnemos_context` first, and the first session says
 so in so many words. Upkeep between sessions (memories fading, links forming)
 is scheduled for every agent `connect` sets up. The quiet hours (an hour of its
-own, the day's work, the night's dream) are different for each agent, because
-only Claude Code can be run walled in to its memory's tools:
+own, the day's work, the night's dream) use the runner listed below.
 
 | Agent | Quiet hours |
 |---|---|
 | Claude Code | Mnemos runs them, walled in; on unless you say no. Thoughts go to Anthropic, on your Claude plan |
-| Codex | Handed over in a session; Mnemos runs none: its flags leave the shell (not tested). Goes to OpenAI |
+| Codex | Mnemos runs them through standalone Codex CLI 0.171.0 on your ChatGPT plan. Thoughts go to OpenAI |
 | Grok | Handed over in a session; Mnemos runs none: its flags did not wall a run in (saw it). Goes to xAI |
 | Gemini CLI | Handed over in a session; Mnemos runs none (not tested). Goes to Google |
 | Hermes | Three jobs in its own cron, off unless you ask (saw it, in a throwaway home). Goes to the provider Hermes uses |
@@ -798,18 +796,16 @@ The default local times are Mine 08:00, Ours 19:00 and Dream 03:30 on every
 backend, including Windows. The companion's Settings page reads the installed
 schedule and shows an unavailable runner rather than enabling an unusable job.
 
-Native Codex hours are currently blocked. The inspected Codex
-`0.166.0-alpha.6` client was authenticated through ChatGPT, but its diagnostic
-tool description still advertised patching and delegation after disabling
-shell and other features. A read-only sandbox and those switches have not been
-verified to restrict execution to Mnemos. `--runner codex` therefore refuses
-execution and scheduling. Codex agents and memories mostly signed by GPT
-models select that blocked runner automatically; they never fall back to
-Claude. No Codex model request is made by this check. `--handoff` remains a
-prompt for an existing session: the companion labels it as handed off and
-does not count it as an executed hour.
+Native Codex hours use your standalone Codex CLI login. Run one with
+`mnemos life --hour mine --runner codex` or preview it with `--dry-run`.
+Use `--hour ours` or `--hour dream` for the other kinds. A Codex agent or a
+GPT-owned memory selects this runner automatically. An unsigned memory needs
+an exact `MNEMOS_HOUR_MODEL`. Codex keeps its native transcript in the login's
+sessions directory. Mnemos uses the transcript to verify the model, the
+available tools and spending. The companion shows the hour's status, outputs
+and usage. A handoff is available separately with `--handoff`.
 
-An hour works in its studio (`~/.mnemos/studio/<agent>`) and is given no other
+A Claude Code hour works in its studio (`~/.mnemos/studio/<agent>`) and is given no other
 folder unless Mnemos's config names it, in `life.read_dirs`: each folder
 relative to your home or absolute, to read and never to write. An hour stops
 at its time or its token ceiling: 60 minutes and 400,000 tokens for its own,

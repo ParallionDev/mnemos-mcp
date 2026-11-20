@@ -608,10 +608,10 @@ def test_the_hour_is_its_memorys_own_model(db, home, tmp_path):
     assert argv[argv.index('--model') + 1] == 'claude-sonnet-5-5'
 
 
-def test_a_memory_of_another_kind_of_model_has_no_hour(db, home, tmp_path):
+def test_claude_cannot_run_a_memory_of_another_kind_of_model(db, home, tmp_path):
     signed_work(db, 'gpt-6-sol')
 
-    record = run(db)
+    record = run(db, runner="claude-code")
 
     assert record['status'] == 'skipped'
     assert 'run Claude' in record['reason'] and 'gpt-6-sol' in record['reason']

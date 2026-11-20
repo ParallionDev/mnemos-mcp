@@ -136,9 +136,10 @@ def test_headless_worker_timeout_stops_the_tree(tmp_path):
     assert time.monotonic() - started < 5
 
 
-def test_codex_never_falls_back_to_claude_and_cannot_schedule_hours(tmp_path, monkeypatch, os_scheduler):
+def test_missing_codex_never_falls_back_to_claude_and_cannot_schedule_hours(tmp_path, monkeypatch, os_scheduler):
     monkeypatch.setattr(scheduler, 'detect_backend', lambda system=None: 'windows')
     monkeypatch.setenv('MNEMOS_CLAUDE_BIN', fake_claude(tmp_path))
+    monkeypatch.setenv('MNEMOS_CODEX_BIN', str(tmp_path / 'missing-codex'))
     db = tmp_path / 'gpt.db'
     runtime = MnemosRuntime(db_path=str(db), agent_id='custom', person_id='eli', project_scope='port',
                             use_dedicated_model=False)
@@ -151,7 +152,7 @@ def test_codex_never_falls_back_to_claude_and_cannot_schedule_hours(tmp_path, mo
     exporter = Exporter.for_scope(db_path=str(db), agent_id='custom', person_id='eli', project_scope='port')
     status = exporter.hours_runner()
     assert status['runner'] == 'codex' and not status['available']
-    assert 'apply_patch' in status['reason']
+    assert 'codex executable' in status['reason']
     assert exporter.schedule() == []
     record = life.run_hour('mine', db_path=str(db), agent_id='custom', runner='codex', out=io.StringIO())
     assert record['status'] == 'failed' and record['id'] == ''

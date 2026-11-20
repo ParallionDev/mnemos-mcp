@@ -79,7 +79,7 @@ class Hours:
 
     Every agent can have an hour handed to it (``life --handoff``, which
     needs no command of Mnemos's and no particular model). Two can schedule
-    it with their own scheduler. Claude Code alone has Mnemos run the hour,
+    it with their own scheduler. Claude Code and Codex have Mnemos run the hour,
     walled in (``life.py``). ``vendor`` is who sees what the agent thinks
     over in an hour; ``cost`` is what an hour spends, in the words the first
     session says. Off unless the person says yes."""
@@ -163,7 +163,7 @@ CLAUDE_CODE = Harness(
     markers=("CLAUDECODE",),
     wake_event="SessionStart",
     cue_event="UserPromptSubmit",
-    notes=("The only agent whose quiet hours run (they run Claude Code itself).",),
+    notes=("Quiet hours run Claude Code itself.",),
 )
 
 CODEX = Harness(
@@ -171,7 +171,7 @@ CODEX = Harness(
     label="Codex",
     command="codex",
     level=INSTALLS,
-    version="0.166.0-alpha.6 (Windows diagnostic)",
+    version="0.171.0 (Windows Quiet Hours)",
     mcp=Ability(True, "codex mcp add (writes ~/.codex/config.toml)", SAW),
     wake=Ability(
         True,
@@ -187,23 +187,15 @@ CODEX = Harness(
     headless="codex exec",
     hours=Hours(
         vendor="OpenAI",
-        cost=(
-            "no hour runs by itself in Codex: Mnemos has not verified a Codex run limited "
-            "to its memory tools. If they ask you to take one, you take it inside the "
-            "session, on that session's model, so it spends what the session spends and what "
-            "you think over in it goes to OpenAI, as your sessions do"
-        ),
+        cost=("Quiet hours run your Codex CLI on your ChatGPT plan. "
+              "The hour prompt and memory it recalls go to OpenAI."),
         runner=Runner(
             command="codex exec",
-            flags="--sandbox read-only --ignore-user-config --ignore-rules --ephemeral; features.shell_tool=false",
-            mcp="isolated mcp_servers config (execution not certified)",
-            walled=None,
+            flags="--strict-config --ignore-user-config --ignore-rules --sandbox read-only --json",
+            mcp="one scoped Mnemos server, with a tool allowlist for each hour",
+            walled=True,
             proof=SAW,
-            why=(
-                "0.166.0-alpha.6 on Windows still advertises apply_patch and agent delegation "
-                "in debug prompt-input with shell, apps, plugins, browser and multi_agent disabled; "
-                "an exclusive Mnemos tool boundary, model provenance and run limits are not verified"
-            ),
+            why="",
         ),
     ),
     then=("In Codex, open /hooks and approve the Mnemos hooks: Codex skips hooks nobody reviewed.",),
@@ -211,7 +203,7 @@ CODEX = Harness(
     markers=(),
     wake_event="SessionStart",
     cue_event="UserPromptSubmit",
-    notes=("ChatGPT authentication was observed; no unattended model run was launched because tool isolation is uncertified.",),
+    notes=("Native Mine, Ours and Dream verified with standalone Codex on Windows.",),
 )
 
 GROK = Harness(
