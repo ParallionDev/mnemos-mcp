@@ -1317,10 +1317,8 @@ def _blueprint(
 ) -> dict:
     """What would be scheduled for this command's scope (``scheduler.plan``).
 
-    With ``hours``, the quiet hours' environment is found now, the claude
-    command and the Claude login, because a job started in the background
-    finds neither. Without a claude command they can't be scheduled
-    (``hours_ready`` is false)."""
+    With ``hours``, find the selected runner and keep the paths and settings
+    it needs when the scheduler starts it outside the current shell."""
     from .setup import scheduler
 
     scope = _cli_scope(args)
@@ -1328,19 +1326,28 @@ def _blueprint(
     hour_env = None
     from . import life
 
-    runner = getattr(args, 'runner', None) or life.configured_runner(
+    explicit_runner = getattr(args, 'runner', None)
+    saved_runner, saved_env = (scheduler.windows_hour_settings(scope)
+                               if not explicit_runner and scheduler.detect_backend() == 'windows'
+                               else (None, {}))
+    runner = explicit_runner or saved_runner or life.configured_runner(
         scope.agent_id, scope.db_path, person_id=scope.person_id, project_scope=scope.project_scope)
-    refusal = life.builtin_refusal(runner, 'mine')
+    codex_binary = saved_env.get("MNEMOS_CODEX_BIN") or os.environ.get("MNEMOS_CODEX_BIN")
+    refusal = (life.builtin_refusal(runner, 'mine', codex_binary=codex_binary)
+               if codex_binary and runner == 'codex' else life.builtin_refusal(runner, 'mine'))
     jobs = scheduler.hour_jobs(mine_at=mine_at, ours_at=ours_at, dream_at=dream_at)
     if runner == "codex" and hours and not refusal:
         from dataclasses import replace
         from . import codex_hour
 
-        hour_env = {"MNEMOS_CODEX_BIN": codex_hour.executable(),
+        hour_env = {**saved_env, "MNEMOS_CODEX_BIN": (
+                        codex_hour.executable(codex_binary) if codex_binary else codex_hour.executable()),
                     "MNEMOS_LIFE_MNEMOS_BIN": mnemos_command}
         for key in ("CODEX_HOME", "MNEMOS_HOUR_MODEL"):
-            if os.environ.get(key):
+            if key not in hour_env and os.environ.get(key):
                 hour_env[key] = os.environ[key]
+        if not saved_env.get("HF_HUB_CACHE"):
+            hour_env["HF_HUB_CACHE"] = codex_hour.embedding_cache()
         jobs = [replace(job, args=(*job.args, "--runner", "codex")) for job in jobs]
     elif hours:
         claude = scheduler.find_claude() if not refusal else None
@@ -1350,6 +1357,10 @@ def _blueprint(
                 mnemos_command=mnemos_command,
                 config_dir=os.environ.get("CLAUDE_CONFIG_DIR") or None,
             )
+            if explicit_runner or saved_runner:
+                from dataclasses import replace
+
+                jobs = [replace(job, args=(*job.args, "--runner", "claude-code")) for job in jobs]
     blueprint = scheduler.plan(
         agent_id=scope.agent_id,
         mnemos_command=mnemos_command,
@@ -1359,6 +1370,8 @@ def _blueprint(
     )
     blueprint['runner'] = runner
     blueprint['hours_unavailable'] = refusal
+    if blueprint['backend'] == 'windows' and (runner == 'codex' or explicit_runner or saved_runner):
+        blueprint['windows_hours'] = scheduler.windows_hour_choice(_scope_args(args), runner, hour_env or saved_env)
     return blueprint
 
 
@@ -1440,7 +1453,7 @@ def _daemon_install(blueprint: dict, *, write: bool, hours: bool = False) -> int
         print(f"Failed to activate background maintenance: {exc}", file=sys.stderr)
         return 1
     if hours and not no_claude:
-        _state.record_hours_choice(agent_id, "yes")
+        _state.record_hours_choice(agent_id, "yes", windows_hours=blueprint.get('windows_hours'))
 
     print(f"\nScheduled {len(entries)} job(s). Background maintenance is active.")
     if retired:
@@ -1616,9 +1629,9 @@ def _daemon_uninstall(blueprint: dict, *, write: bool, only_hours: bool = False)
     if not only_hours:
         found += scheduler.retired_installed(blueprint, crontab)
 
-    if only_hours and write:
-        _state.record_hours_choice(agent_id, "no")
     if not found:
+        if only_hours and write:
+            _state.record_hours_choice(agent_id, "no", windows_hours=blueprint.get('windows_hours'))
         if only_hours:
             print("The quiet hours aren't scheduled.")
         else:
@@ -1644,6 +1657,8 @@ def _daemon_uninstall(blueprint: dict, *, write: bool, only_hours: bool = False)
         print(f"Failed to remove the scheduled jobs: {exc}", file=sys.stderr)
         return 1
 
+    if only_hours:
+        _state.record_hours_choice(agent_id, "no", windows_hours=blueprint.get('windows_hours'))
     print(f"Removed {len(found)} scheduled job(s).")
     return 0
 

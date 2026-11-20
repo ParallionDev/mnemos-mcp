@@ -61,7 +61,10 @@ import urllib.error
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .hour_embeddings import HourLocalModel
 
 log = logging.getLogger(__name__)
 
@@ -194,7 +197,7 @@ def _clip(text: str, limit: int = 600) -> str:
 
 def text_hash(text: str) -> str:
     """Which text a set of passages was cut from."""
-    return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1((text or "").encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
 
 
 def _lesson_hash(lesson: str | None) -> str | None:
@@ -715,12 +718,36 @@ def _encode_lock(model_name: str) -> threading.Lock:
         return _ENCODE_LOCKS.setdefault(model_name, threading.Lock())
 
 
+_hour_local_model: HourLocalModel | None = None
+
+
+def start_hour_local_model(folder: Path) -> HourLocalModel:
+    from .hour_embeddings import HourLocalModel
+
+    global _hour_local_model
+    _hour_local_model = HourLocalModel(folder)
+    return _hour_local_model
+
+
+def numpy_for_similarity():
+    """Keep numerical-library imports out of the native MCP process."""
+    if _hour_local_model is None:
+        try:
+            import numpy
+
+            return numpy
+        except ImportError:
+            pass
+    return None
+
+
 class _LocalEmbedder:
     """Generates embeddings via local sentence-transformers, with the model
     this process shares (``_shared_local_model``)."""
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2"):
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2", *, hour_model: HourLocalModel | None = None):
         self._model_name = model_name
+        self._hour_model = hour_model
         self._model: Any = None
         self._dims = 384
 
@@ -734,17 +761,19 @@ class _LocalEmbedder:
 
     @property
     def loaded(self) -> bool:
-        return self._model is not None
+        return self._model is not None and (self._hour_model is None or self._hour_model.running)
 
     def _get_model(self):
         if self._model is None:
-            self._model = _shared_local_model(self._model_name)
+            self._model = self._hour_model.get() if self._hour_model else _shared_local_model(self._model_name)
         return self._model
 
     def embed(self, text: str) -> list[float] | None:
         model = self._get_model()
         if model is None:
             return None
+        if self._hour_model is not None:
+            return model.encode([text])[0]
         with _encode_lock(self._model_name):
             vec = model.encode(text, normalize_embeddings=True)
         return vec.tolist()
@@ -753,6 +782,8 @@ class _LocalEmbedder:
         model = self._get_model()
         if model is None:
             return [None] * len(texts)
+        if self._hour_model is not None:
+            return model.encode(texts)
         with _encode_lock(self._model_name):
             vecs = model.encode(texts, normalize_embeddings=True, batch_size=32)
         return [v.tolist() for v in vecs]
@@ -993,10 +1024,7 @@ def _similarities(
         dropped.extend(i for i in range(len(rows)) if i not in fits)
     if not shaped:
         return []
-    try:
-        import numpy as np
-    except ImportError:
-        np = None
+    np = numpy_for_similarity()
     if np is not None:
         query = np.asarray(query_values, dtype=np.float64)
         query_norm = float(np.linalg.norm(query))
@@ -1085,6 +1113,9 @@ class EmbeddingIndex:
 
         if api_key:
             self._embedder = _GeminiEmbedder(api_key, model_name or choice["model"])
+            self._available = True
+        elif _hour_local_model is not None and model_name in (None, LOCAL_MODEL):
+            self._embedder = _LocalEmbedder(LOCAL_MODEL, hour_model=_hour_local_model)
             self._available = True
         elif _check_local_deps():
             self._embedder = _LocalEmbedder(model_name or LOCAL_MODEL)

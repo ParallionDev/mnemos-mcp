@@ -865,9 +865,13 @@ def run_simple_server(
     )
     server = simple_mcp
     answerer = None
-    if os.environ.get("MNEMOS_CODEX_HOUR_GATE"):
+    if gate := os.environ.get("MNEMOS_CODEX_HOUR_GATE"):
+        from .store.embedding_index import start_hour_local_model
+
         server = _hour_server(os.environ["MNEMOS_CODEX_HOUR_KIND"])
+        embedding_worker = start_hour_local_model(Path(gate).parent)
     else:
+        embedding_worker = None
         answerer = start_cue_answerer()
         start_warm_up()
 
@@ -883,4 +887,8 @@ def run_simple_server(
     signal.signal(signal.SIGTERM, _shutdown)
 
     logger.info("Starting Mnemos simple MCP server")
-    server.run()
+    try:
+        server.run()
+    finally:
+        if embedding_worker is not None:
+            embedding_worker.close()

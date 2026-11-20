@@ -35,12 +35,14 @@ function head() {
   if (!h) {
     $('state').innerHTML = `${plural(life.memory.count, 'memory', 'memories')} · no quiet hours yet`;
   } else {
-    const end = at(h.end), stale = Date.now() - end.getTime() > 26 * 36e5;
-    $('state').innerHTML = `<b>${tempWord(k, h)}</b> · ${(KIND[h.kind] || esc(h.kind)).toLowerCase()} ended ${ago(Date.now() - end.getTime())}${h.practice ? ' · practice' : ''}${stale ? ' · no hour since' : ''}`;
+    const end = at(h.end), label = (KIND[h.kind] || esc(h.kind)).toLowerCase();
+    const elapsed = end ? Date.now() - end.getTime() : null;
+    const state = elapsed === null ? esc(h.status) : `ended ${ago(elapsed)}`;
+    $('state').innerHTML = `<b>${tempWord(k, h)}</b> · ${label} ${state}${h.practice ? ' · practice' : ''}${elapsed > 26 * 36e5 ? ' · no hour since' : ''}`;
   }
   const v = [];
   if (h) {
-    v.push(h.model && who.model && !sameModel(h.model, who.model)
+    v.push(h.runner !== 'codex' && h.model && who.model && !sameModel(h.model, who.model)
       ? `<span class="flag">ran as ${esc(modelName(h.model))}; nothing it wrote was kept</span>` : `<span class="ok">ran as ${esc(h.modelName || who.name)}</span>`);
     if (h.practice) v.push(h.check === 'rows' ? (h.untouched === false ? '<span class="flag">left something in the real memory</span>' : '<span>real memory untouched</span>') : '<span>checked the older way</span>');
     const refused = [...new Set(h.refused || [])];
@@ -273,10 +275,10 @@ function transition(apply, from, to) {
 
 /* ---------- live ---------- */
 
-async function look() {
+async function look(force = false) {
   // behind other windows it draws nothing; if it's to tell you when it asks you something, it still reads the small
   // life document, only to tell and to count what's waiting in the tab
-  if (document.hidden && life) {
+  if (!force && document.hidden && life) {
     if (!telling(life.identity.agentId)) return;
     try {
       const next = await json(withAgent('../data/life.json'));
@@ -288,8 +290,14 @@ async function look() {
     return;
   }
   let next;
-  try { next = await json(withAgent('../data/life.json')); } catch { if (life) head(); return; }
-  if (life && next.made === life.made) { head(); return; }
+  try { next = await json(withAgent('../data/life.json')); }
+  catch (error) {
+    if (!room) $('state').textContent = 'Couldn’t read its memory. Trying again shortly.';
+    if (force) throw error;
+    return;
+  }
+  if (room && life && next.made < life.made) return;
+  if (room && next.made === life.made && life.memory?.version === version) { head(); return; }
   life = next;
   if (life.missing) return missing();
   nav.hidden = false;
@@ -344,7 +352,9 @@ function start() {
       send: async (request) => {
         const r = await fetch(withAgent('../act'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
         const answer = await r.json().catch(() => ({ error: 'It couldn’t be sent just now.' }));
-        if (answer.result) await look();
+        if (answer.result !== undefined) {
+          try { await look(true); } catch (error) { console.error('Could not refresh the log after saving', error); }
+        }
         return answer;
       },
       // its notes you've read here, so it knows you have
@@ -485,8 +495,15 @@ $('look').addEventListener('click', (e) => { const b = e.target.closest('[data-l
 addEventListener('mnemos-theme', () => { lookNow(); if (room && document.querySelector('.specimen canvas')) room.refresh(); });
 lookNow();
 
-await look();
-setInterval(look, EVERY);
+async function refresh() {
+  try { await look(); }
+  catch (error) {
+    if (!room) $('state').textContent = 'Couldn’t show its memory. Trying again shortly.';
+    console.error('Could not show the log', error);
+  }
+}
+refresh();
+setInterval(refresh, EVERY);
 lookForMinds();
 setInterval(lookForMinds, 60_000);
 setInterval(() => { if (life && !life.missing) head(); }, 15_000);     // it cools while you read

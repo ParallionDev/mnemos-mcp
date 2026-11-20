@@ -649,6 +649,7 @@ class Exporter:
             model = r.get("model") or ""
             out.append({
                 "id": r["id"], "kind": r.get("kind"), "practice": practice, "status": r.get("status"),
+                "runner": r.get("runner"),
                 'handoff': bool(r.get('handoff')),
                 "reason": r.get("reason") or "", "start": r.get("started_at"), "end": r.get("ended_at"),
                 "minutes": round((end - start).total_seconds() / 60, 1) if start and end else None,
@@ -830,10 +831,15 @@ class Exporter:
     def hours_runner(self) -> dict:
         """State the selected runner's availability without executing it."""
         from .. import life
+        from ..setup import scheduler
 
-        runner = life.configured_runner(self.scope.agent_id, str(self.db),
-                                       person_id=self.scope.person_id, project_scope=self.scope.project_scope)
-        why = life.builtin_refusal(runner, 'mine')
+        saved, env = (scheduler.windows_hour_settings(self.scope)
+                      if scheduler.detect_backend() == 'windows' else (None, {}))
+        runner = saved or life.configured_runner(self.scope.agent_id, str(self.db),
+                                                person_id=self.scope.person_id, project_scope=self.scope.project_scope)
+        binary = (env.get("MNEMOS_CODEX_BIN") or os.environ.get("MNEMOS_CODEX_BIN")) if runner == "codex" else None
+        why = (life.builtin_refusal(runner, 'mine', codex_binary=binary)
+               if binary else life.builtin_refusal(runner, 'mine'))
         return {'runner': runner, 'available': not bool(why), 'reason': why, 'message': why}
 
 

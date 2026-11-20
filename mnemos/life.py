@@ -183,7 +183,7 @@ def hand_off_model(path, scope) -> str:
         store.close()
 
 
-def builtin_refusal(runner: str, kind: str) -> str:
+def builtin_refusal(runner: str, kind: str, *, codex_binary: str | None = None) -> str:
     """Why Mnemos won't run this agent's hour by itself, or ``""`` when it will.
 
     Only an agent whose flags are known to wall the run in to Mnemos's tools
@@ -198,7 +198,7 @@ def builtin_refusal(runner: str, kind: str) -> str:
     if harness.key == "claude-code":
         return ""
     if harness.key == "codex":
-        why = codex_hour.unavailable()
+        why = codex_hour.unavailable(codex_binary) if codex_binary else codex_hour.unavailable()
         return why + hand if why else ""
     built = harness.hours.runner if harness.hours else None
     if built is None:
@@ -234,9 +234,13 @@ def configured_runner(agent_id: str, db_path: str | None = None, *,
             model = ''
         finally:
             store.close()
-        if model.startswith(('gpt-', 'o1', 'o3', 'o4')):
+        if _codex_model(model):
             return 'codex'
     return 'claude-code'
+
+
+def _codex_model(model: str) -> bool:
+    return model.casefold().startswith(("gpt-", "o1", "o3", "o4"))
 
 
 def studio_dir(agent_id) -> Path:
@@ -300,10 +304,10 @@ def hour_model(path, scope, runner="claude-code") -> tuple[str, str]:
     model's (the hours run Claude Code) has no hour; one with nothing signed
     yet has HOUR_MODEL's. MNEMOS_HOUR_MODEL is the person's own choice."""
     if runner == "codex":
-        model = hand_off_model(path, scope)
+        model = hand_off_model(path, scope).casefold()
         if not model:
             return "", "Choose an exact Codex model with MNEMOS_HOUR_MODEL for this unsigned memory."
-        if not model.startswith(("gpt-", "o1", "o3", "o4")):
+        if not _codex_model(model):
             return "", f"The selected Codex runner cannot run the resident model {model}."
         return model, ""
     chosen = os.environ.get("MNEMOS_HOUR_MODEL", "").strip()
@@ -446,9 +450,6 @@ def _rhymes(store, path, scope, since, *, local_only=False) -> list[dict]:
     try:
         from .store.embedding_index import EmbeddingIndex
 
-        index = EmbeddingIndex(db_path=str(path), read_only=True, **({"provider": "local"} if local_only else {}))
-        if not index.available:
-            return []
         conn = store._get_conn()
         fresh = [dict(row) for row in conn.execute(
             "SELECT id, content, created_at FROM engrams "
@@ -467,6 +468,9 @@ def _rhymes(store, path, scope, since, *, local_only=False) -> list[dict]:
             (scope["agent_id"], scope["person_id"], scope["project_scope"], cutoff),
         ).fetchall()}
         if not older:
+            return []
+        index = EmbeddingIndex(db_path=str(path), read_only=True, **({"provider": "local"} if local_only else {}))
+        if not index.available:
             return []
         low, high = RHYME_SIMILARITY
         pairs: list[dict] = []

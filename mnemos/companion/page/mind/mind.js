@@ -375,7 +375,7 @@ function warm() {
     const l = D.links[li];
     if (heat[l.s] > 0.02 && heat[l.t] > 0.02) linkHeat[li] = Math.min(heat[l.s], heat[l.t]);
   }
-  lastHour = L.hours.find((hour) => !hour.handoff) || null;
+  lastHour = L.hours.find((hour) => !hour.handoff && hour.end) || null;
   warmth = temperature(lastHour);
   wake();
 }
@@ -1090,7 +1090,7 @@ function gpuPoll() {
 function verifyHTML(h) {
   if (!h) return '';
   const who = L.identity, out = [];
-  out.push(h.model && who.model && !sameModel(h.model, who.model)
+  out.push(h.runner !== 'codex' && h.model && who.model && !sameModel(h.model, who.model)
     ? `<span class="flag">ran as ${esc(modelName(h.model))}; nothing it wrote was kept</span>` : `<span class="ok">ran as ${esc(h.modelName || who.name)}</span>`);
   if (h.practice) {
     if (h.check === 'rows') out.push(h.untouched === false ? '<span class="flag">left something in the real memory</span>' : '<span>real memory untouched</span>');
@@ -1317,7 +1317,7 @@ function headHTML(h, first) {
   const s = at(h.start), e = at(h.end);
   return `${first ? '<div class="label">What it left</div>' : ''}
     <h2>${KIND_LONG[h.kind] || esc(h.kind)}, ${longDay(s)}</h2>
-    <p class="when">${clock(s)} to ${clock(e)}${h.practice ? ' · practice, on a copy of its memory, so what it wrote stays in the copy' : ''} · it ${trailSentence(h).replace(/^It /, '').replace(/\.$/, '')}.</p>`;
+    <p class="when">${clock(s)}${e ? ` to ${clock(e)}` : ` · ${esc(h.status)}`}${h.practice ? ' · practice, on a copy of its memory, so what it wrote stays in the copy' : ''}${e ? ` · it ${trailSentence(h).replace(/^It /, '').replace(/\.$/, '')}.` : ''}</p>`;
 }
 function renderPaper() {
   pictures = new Map((L.studio || []).filter((f) => f.picture).map((f) => [f.path, f]));

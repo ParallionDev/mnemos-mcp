@@ -143,9 +143,11 @@ def test_missing_codex_never_falls_back_to_claude_and_cannot_schedule_hours(tmp_
     db = tmp_path / 'gpt.db'
     runtime = MnemosRuntime(db_path=str(db), agent_id='custom', person_id='eli', project_scope='port',
                             use_dedicated_model=False)
-    runtime.capture('A disposable fixture, not words from a real model run.', signed_as='gpt-6.1-sol')
+    runtime.capture('A disposable fixture, not words from a real model run.', signed_as='GPT-6')
     runtime.close()
     assert life.configured_runner('custom', str(db), person_id='eli', project_scope='port') == 'codex'
+    assert life.hour_model(db, {'agent_id': 'custom', 'person_id': 'eli', 'project_scope': 'port'},
+                           runner='codex') == ('gpt-6', '')
     scope = ['--agent-id', 'custom', '--db-path', str(db), '--person-id', 'eli', '--project-scope', 'port']
     assert cli.main([*scope, 'daemon', 'install', '--hours', '--write']) == 1
     assert len(os_scheduler.windows) == 2  # upkeep only
@@ -157,6 +159,44 @@ def test_missing_codex_never_falls_back_to_claude_and_cannot_schedule_hours(tmp_
     record = life.run_hour('mine', db_path=str(db), agent_id='custom', runner='codex', out=io.StringIO())
     assert record['status'] == 'failed' and record['id'] == ''
     assert not (life.hours_dir('custom') / 'hours.jsonl').exists()
+
+
+def test_windows_schedule_keeps_explicit_runner_when_edited_or_reenabled(tmp_path, monkeypatch, os_scheduler):
+    from mnemos import codex_hour
+
+    monkeypatch.setattr(scheduler, 'detect_backend', lambda system=None: 'windows')
+    binary = tmp_path / 'codex.exe'
+    binary.touch(mode=0o700)
+    monkeypatch.setenv('MNEMOS_CODEX_BIN', str(binary))
+    monkeypatch.setenv('MNEMOS_HOUR_MODEL', 'gpt-6.2-sol')
+    monkeypatch.setenv('HF_HUB_CACHE', str(tmp_path / 'models'))
+    monkeypatch.delenv('SENTENCE_TRANSFORMERS_HOME', raising=False)
+    monkeypatch.setattr(codex_hour, '_version', lambda *_: codex_hour.VERSION)
+    db = Path.home() / '.mnemos' / 'custom.db'
+    EngramStore(db).close()
+    scope = ['--agent-id', 'custom']
+    install = [*scope, 'daemon', 'install', '--hours', '--write']
+    assert cli.main([*install, '--runner', 'codex']) == 0
+    for key in ('MNEMOS_CODEX_BIN', 'MNEMOS_HOUR_MODEL', 'HF_HUB_CACHE'):
+        monkeypatch.delenv(key)
+    exporter = Exporter.for_scope(agent_id='custom')
+    assert life.configured_runner('custom', str(db)) == 'claude-code'
+    assert exporter.hours_runner()['available']
+    assert exporter.hours_runner()['runner'] == 'codex'
+    assert cli.main([*install, '--dream-at', '04:40']) == 0
+    assert {entry['kind'] for entry in exporter.schedule()} == {'mine', 'ours', 'dream'}
+    assert next(entry['when'] for entry in exporter.schedule() if entry['kind'] == 'dream') == {'Hour': 4, 'Minute': 40}
+    assert cli.main([*scope, 'daemon', 'uninstall', '--hours', '--write']) == 0
+    assert exporter.schedule() == []
+    assert exporter.hours_runner()['runner'] == 'codex'
+    assert cli.main(install) == 0
+    for job in scheduler.HOUR_JOBS:
+        manifest = json.loads(scheduler.windows_config_path('custom', job).read_text(encoding='utf-8'))
+        assert manifest['argv'][-2:] == ['--runner', 'codex']
+        assert manifest['environment']['MNEMOS_HOUR_MODEL'] == 'gpt-6.2-sol'
+        assert manifest['environment']['HF_HUB_CACHE'] == str(tmp_path / 'models')
+    other = Exporter.for_scope(db_path=str(tmp_path / 'other.db'), agent_id='custom')
+    assert other.hours_runner()['runner'] == 'claude-code'
 
 
 def test_native_handoff_is_visible_and_never_reported_as_executed(tmp_path):

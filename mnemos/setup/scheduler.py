@@ -825,6 +825,57 @@ def windows_config_path(agent_id: str, job: SchedulerJob) -> Path:
     return Path.home() / '.mnemos' / 'tasks' / 'windows' / (windows_task_name(agent_id, job) + '.json')
 
 
+_WINDOWS_HOUR_ENV = ('MNEMOS_CODEX_BIN', 'MNEMOS_HOUR_MODEL', 'CODEX_HOME', 'HF_HUB_CACHE')
+
+
+def windows_hour_choice(scope_args, runner: str, environment: dict) -> dict:
+    return {'scope': list(scope_args), 'runner': runner, 'environment': {
+        key: environment[key] for key in _WINDOWS_HOUR_ENV
+        if isinstance(environment.get(key), str) and environment[key]
+    }}
+
+
+def windows_hour_settings(scope) -> tuple[str | None, dict[str, str]]:
+    """Recover an explicit runner and its settings from this scope's saved actions.
+
+    The companion may start with a different PATH or environment from the
+    command that installed the tasks. Reuse only the native runner's known
+    settings, from a generated action for this exact store and scope.
+    """
+    from .state import hours_choice_data
+
+    selections = []
+    prefix = ['--agent-id', scope.agent_id, '--person-id', scope.person_id,
+              '--project-scope', scope.project_scope, '--db-path']
+    store = Path(scope.db_path).expanduser().resolve()
+    for job in HOUR_JOBS:
+        try:
+            config = json.loads(windows_config_path(scope.agent_id, job).read_text(encoding='utf-8'))
+            argv = config['argv']
+            if (argv[1:8] != prefix or Path(argv[8]).resolve() != store
+                    or argv[9:-2] != list(job.args) or argv[-2] != '--runner'):
+                continue
+            runner = argv[-1]
+            if runner not in ('codex', 'claude-code'):
+                continue
+            selection = windows_hour_choice(argv[1:9], runner, config['environment'])
+            selections.append((runner, selection['environment']))
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            continue
+    if selections:
+        return selections[0] if all(selection == selections[0] for selection in selections) else (None, {})
+    saved = hours_choice_data(scope.agent_id).get('windows_hours')
+    if isinstance(saved, dict):
+        argv = saved.get('scope')
+        runner = saved.get('runner')
+        environment = saved.get('environment')
+        if (isinstance(argv, list) and len(argv) == 8 and argv[:7] == prefix
+                and isinstance(argv[7], str) and Path(argv[7]).resolve() == store and runner in ('codex', 'claude-code')
+                and isinstance(environment, dict)):
+            return runner, windows_hour_choice(argv, runner, environment)['environment']
+    return None, {}
+
+
 def windows_job_active(agent_id: str, job: SchedulerJob) -> bool:
     """Whether the actual Windows task exists and is enabled."""
     from .windows_tasks import query

@@ -32,6 +32,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,6 +55,7 @@ OPUS = "claude-opus-5-5"
 SCOPE = {"agent_id": AGENT, "person_id": "user", "project_scope": "global"}
 HOUR = "01K6WQTESTHOUR000000000001"
 ENGRAM = re.compile(r"engram_[0-9A-Z]{26}")
+BROWSER_HOME = Path.home()
 # A 1x1 PNG.
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
@@ -63,7 +65,10 @@ PNG = bytes.fromhex(
 
 @pytest.fixture(autouse=True)
 def no_real_scheduler(monkeypatch):
-    """No test asks the machine's launchd, systemd or crontab anything."""
+    """No test asks the machine's actual schedulers anything."""
+    from mnemos.setup import windows_tasks
+
+    monkeypatch.setattr(windows_tasks, "query", lambda name: None)
     monkeypatch.setattr(log_export, "_launchd_loaded", lambda label: True)
     monkeypatch.setattr(log_export, "_systemd_active", lambda timer: True)
     monkeypatch.setattr(log_export, "_crontab", lambda: "")
@@ -725,6 +730,40 @@ def test_the_page_turns_the_quiet_hours_on_at_its_times_and_off(mind, monkeypatc
     assert (on["mine_at"], on["ours_at"], on["dream_at"]) == ((7, 15), None, (3, 5))   # an empty time keeps its default
     assert on["agent_id"] == AGENT
     assert (off["daemon_command"], off["hours"], off["write"]) == ("uninstall", True, True)
+
+
+@pytest.mark.skipif(not (os.environ.get("MNEMOS_TEST_EDGE") and shutil.which("node")),
+                    reason="set MNEMOS_TEST_EDGE to run the browser regression with Node")
+@pytest.mark.parametrize("mode", ("running", "settings"))
+def test_quiet_hours_in_edge(mode, mind, tmp_path, monkeypatch, os_scheduler):
+    from mnemos import codex_hour
+    from mnemos.setup import scheduler, windows_tasks
+
+    monkeypatch.setattr(scheduler, "detect_backend", lambda system=None: "windows")
+    monkeypatch.setattr(windows_tasks, "query", os_scheduler.windows_query)
+    binary = tmp_path / "codex.exe"
+    binary.touch(mode=0o700)
+    monkeypatch.setenv("MNEMOS_CODEX_BIN", str(binary))
+    monkeypatch.setenv("MNEMOS_HOUR_MODEL", "gpt-6.2-sol")
+    monkeypatch.setattr(codex_hour, "_version", lambda *_: codex_hour.VERSION)
+    args = ["--agent-id", AGENT, "--db-path", str(store_path()), "daemon", "install",
+            "--hours", "--write", "--runner", "codex", "--mine-at", "12:11", "--ours-at", "13:12"]
+    assert main(args) == 0
+    monkeypatch.delenv("MNEMOS_CODEX_BIN")
+    monkeypatch.delenv("MNEMOS_HOUR_MODEL")
+    exporter = Exporter.for_scope(db_path=str(store_path()), agent_id=AGENT)
+    if mode == "running":
+        assert exporter.hours_dir is not None
+        active = {"id": "live-dream", "kind": "dream", "status": "running", "runner": "codex",
+                  "started_at": datetime.now(timezone.utc).isoformat(), "ended_at": "", "store": "live"}
+        (exporter.hours_dir / "running.json").write_text(json.dumps(active), encoding="utf-8")
+    with serving(exporter) as server:
+        # Edge requires the real Windows profile for process startup. The
+        # browser's own profile is a temporary directory created by the test.
+        env = dict(os.environ, HOME=str(BROWSER_HOME), USERPROFILE=str(BROWSER_HOME))
+        test = subprocess.run(["node", str(Path(__file__).with_name("quiet_hours_browser.mjs")), server.url, mode],
+                              capture_output=True, encoding="utf-8", timeout=90, env=env)
+        assert test.returncode == 0, test.stdout + test.stderr
 
 
 def test_the_quiet_hours_take_only_a_yes_or_no_and_times_of_day(mind, monkeypatch):

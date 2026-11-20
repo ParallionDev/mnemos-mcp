@@ -68,7 +68,7 @@ from .retrieval.reactive import MATCHED_WORDS, ReactiveRetriever, RetrievalResul
 # Re-exported: MnemosScope and resolve_scope moved to simple_scope but
 # remain importable from here for existing consumers.
 from .simple_scope import MnemosScope, resolve_scope  # noqa: F401
-from .store.embedding_index import WRITE_EMBED_SECONDS, EmbeddingIndex, passages
+from .store.embedding_index import WRITE_EMBED_SECONDS, EmbeddingIndex, numpy_for_similarity, passages
 from .core.engram import Engram
 from .core.placeholders import TEMPLATED_IMPACTS, is_templated
 from .store.archive import resharpen
@@ -888,10 +888,7 @@ def _idea_similarities(values: list[list[float]]) -> tuple[Any, float, float]:
     _IDEA_COHESION_PCT percentiles of the pairs (each pair once, linear
     interpolation), before the floor. With numpy when it imports; the same
     rule in pure Python otherwise."""
-    try:
-        import numpy as np
-    except ImportError:
-        np = None
+    np = numpy_for_similarity()
     count = len(values)
     if np is not None:
         matrix = np.asarray(values, dtype=float)
@@ -2688,6 +2685,13 @@ class MnemosRuntime:
         if self._store is not None:
             return
 
+        hour_gate = os.environ.get("MNEMOS_CODEX_HOUR_GATE")
+        if hour_gate:
+            from .codex_hour import phase
+
+            hour_folder = Path(hour_gate).parent
+            phase(hour_folder, "Memory runtime initialization started")
+
         if self._read_only:
             self._store = ReadOnlyEngramStore(self.scope.db_path)
             # A read-only index opens the database read-only and creates no
@@ -2739,6 +2743,8 @@ class MnemosRuntime:
             self._store,
             embedding_index=self._embedding_index,
         )
+        if hour_gate:
+            phase(hour_folder, "Memory runtime initialization completed")
 
     def warm(self) -> None:
         """Do a first call's slow work before the call comes: open the store
@@ -3353,10 +3359,7 @@ class MnemosRuntime:
         if not resident:
             self._set_meta("ideas_noticed_at", now.isoformat())
             return 0
-        try:
-            import numpy as np
-        except ImportError:
-            np = None
+        np = numpy_for_similarity()
         candidates = [dict(row) for row in conn.execute(
             "SELECT id, impact, tags, author_model, author_session, created_at "
             "FROM engrams WHERE owner_agent_id = ? AND person_id = ? AND project_scope = ? "

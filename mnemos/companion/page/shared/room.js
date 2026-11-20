@@ -190,7 +190,7 @@ export class Room {
       const pics = h.made.map((p) => life.studio.find((f) => f.path === p)).filter((f) => f && f.picture);
       const ok = h.status === 'done' && !h.reason;
       const facts = [
-        h.modelName ? (h.handoff ? `prepared for ${esc(h.modelName)}` : h.model && who.model && !sameModel(h.model, who.model) ? `<span class="flag">ran as ${esc(h.modelName)}; nothing it wrote was kept</span>` : `ran as ${esc(h.modelName)}`) : null,
+        h.modelName ? (h.handoff ? `prepared for ${esc(h.modelName)}` : h.runner !== 'codex' && h.model && who.model && !sameModel(h.model, who.model) ? `<span class="flag">ran as ${esc(h.modelName)}. Nothing it wrote was kept.</span>` : `ran as ${esc(h.modelName)}`) : null,
         h.practice ? (h.check === 'rows' ? (h.untouched === false ? '<span class="flag">left something in the real memory</span>' : 'real memory untouched') : 'checked the older way') : null,
         h.refused.length ? `<span class="flag">refused: ${[...new Set(h.refused)].map(esc).join(', ')}</span>` : 'nothing refused',
         ok ? null : `<span class="flag">${esc(h.reason || h.status)}</span>`,
@@ -199,7 +199,7 @@ export class Room {
       const entries = [...h.journal].reverse();
       return `<article class="ev hour" data-hour="${esc(h.id)}">${t}<div class="b">
         ${kind(KIND[h.kind] || esc(h.kind), temp)}
-        <div class="line">${clock(at(h.start))} to ${clock(at(h.end))}${h.minutes != null ? ` · ${h.minutes < 1 ? 'under a minute' : `${Math.round(h.minutes * 10) / 10} minutes`}` : ''}${h.practice ? ' · practice, on a copy of its memory' : ''}</div>
+        <div class="line">${clock(at(h.start))}${h.end ? ` to ${clock(at(h.end))}` : ''}${h.minutes != null ? ` · ${h.minutes < 1 ? 'under a minute' : `${Math.round(h.minutes * 10) / 10} minutes`}` : ''}${h.practice ? ' · practice, on a copy of its memory' : ''}</div>
         <div class="sub">${esc(trailSentence(h))}</div>
         ${pics.length ? `<div class="thumbs">${pics.map((f) => `<button class="thumb" type="button" data-pic="${esc(f.picture)}" data-cap="${esc(f.path)}" aria-label="Open ${esc(f.path)}"><img src="${esc(f.picture)}" alt="" loading="lazy"></button>`).join('')}</div>` : ''}
         ${entries.map((e) => `<div class="inner"><div class="kd small">Its journal${e.mood ? ` · ${esc(e.mood)}` : ''}</div>${this.entry(e.id, e.text, SHORT)}</div>`).join('')}
@@ -557,29 +557,30 @@ export class Room {
      Mnemos tunes itself. What's set here is what `mnemos daemon install --hours` would do, on this machine. */
   settingsHTML() {
     const { who, life } = this.ctx();
-    const plan = life.schedule || [], at = (k) => plan.find((p) => p.kind === k);
-    const hhmm = (w) => (w ? `${String(w.Hour ?? 0).padStart(2, '0')}:${String(w.Minute ?? 0).padStart(2, '0')}` : '');
-    const DEFAULT = { mine: '08:00', ours: '19:00', dream: '03:30' };
-    const saved = { on: plan.length > 0, mine: hhmm(at('mine')?.when) || DEFAULT.mine, ours: hhmm(at('ours')?.when) || DEFAULT.ours, dream: hhmm(at('dream')?.when) || DEFAULT.dream };
-    const h = this.hours || saved, changed = JSON.stringify(h) !== JSON.stringify(saved);
+    const plan = life.schedule || [], h = this.currentHours();
+    const changed = this.hours !== null && JSON.stringify(h) !== JSON.stringify(this.savedHours());
     const notice = this.notices.get('hours');
     const off = plan.filter((p) => !p.loaded);
-    const blocked = life.hoursRunner?.available === false || Boolean(life.scheduleError);
-    const unavailable = life.scheduleError || life.hoursRunner?.message;
+    const unknown = Boolean(life.scheduleError);
+    const unavailable = life.hoursRunner?.available === false ? life.hoursRunner.message : '';
+    const owner = person(who) === 'you' ? 'your' : `${esc(person(who))}’s`;
+    const runner = life.hoursRunner?.runner === 'codex' ? `They run Codex and use ${owner} ChatGPT plan.`
+      : life.hoursRunner?.runner === 'claude-code' ? `They run Claude Code and use ${owner} Claude plan.` : '';
     const row = (k, label, what) => `<label class="set-row"><span><span class="set-k">${label}</span><span class="set-d">${what}</span></span>
-      <input class="set-time" type="time" data-hours-time="${k}" value="${esc(h[k])}"${h.on ? '' : ' disabled'} aria-label="${label}, starts at"></label>`;
+      <input class="set-time" type="time" data-hours-time="${k}" value="${esc(h[k])}"${h.on && !unknown && !unavailable ? '' : ' disabled'} aria-label="${label}, starts at"></label>`;
     const hoursPanel = who.unfiled ? `<div class="belief set"><div class="set-title">Quiet hours</div>
         <p class="set-d">${esc(who.name)}’s memory is from before quiet hours, so there’s nothing here to set. This page only reads it.</p></div>` : null;
     return `<section class="settings">
       ${hoursPanel || `<div class="belief set">
         <div class="set-head"><div><div class="set-title">Quiet hours</div>
-          <p class="set-d">${blocked ? esc(unavailable) : `Time between conversations that’s ${esc(who.name)}’s own: an hour a day to itself, half an hour for the day’s work, and a short time each night to dream over its memory. They run Claude on its own and use ${person(who) === 'you' ? 'your' : `${esc(person(who))}’s`} Claude plan.`}</p></div>
-          <button class="switch" type="button" role="switch" aria-checked="${h.on}" data-hours-on="${h.on ? 'off' : 'on'}"${blocked && !h.on ? ' disabled' : ''}><span class="knob" aria-hidden="true"></span><span class="vh">Quiet hours</span></button></div>
+          <p class="set-d">Time between conversations that’s ${esc(who.name)}’s own: an hour a day to itself, half an hour for the day’s work, and a short time each night to dream over its memory. ${runner}</p></div>
+          ${unknown ? '' : `<button class="switch" type="button" role="switch" aria-checked="${h.on}" data-hours-on="${h.on ? 'off' : 'on'}"${unavailable && !h.on ? ' disabled' : ''}><span class="knob" aria-hidden="true"></span><span class="vh">Quiet hours</span></button>`}</div>
         <div class="set-rows">${row('mine', 'Its own hour', 'An hour to itself')}${row('ours', 'Our hour', 'Half an hour for the day’s work')}${row('dream', 'The dream', 'A short time each night')}</div>
+        ${unavailable ? `<p class="set-d flag">${esc(unavailable)}</p>` : ''}
         ${off.length ? `<p class="set-d flag">${off.length === plan.length ? 'Scheduled, but not loaded: they won’t run until they are.' : `${plural(off.length, 'hour')} scheduled but not loaded.`}</p>` : ''}
         <div class="acts"><span class="hint${notice ? ' flag' : ''}" aria-live="polite">${esc(notice || life.scheduleError || (changed ? 'Not saved yet.' : h.on ? 'Scheduled on this machine.' : 'Off. Nothing runs between conversations.'))}</span>
           ${changed ? '<button class="cancel" type="button" data-hours-reset="1">Undo</button>' : ''}
-          <button class="send" type="button" data-hours-save="1"${changed && this.sending !== 'hours' ? '' : ' disabled'}>${this.sending === 'hours' ? 'Saving…' : 'Save'}</button></div>
+          <button class="send" type="button" data-hours-save="1"${changed && this.sending !== 'hours' && !unknown && (!h.on || !unavailable) ? '' : ' disabled'}>${this.sending === 'hours' ? 'Saving…' : 'Save'}</button></div>
       </div>`}
       ${this.jevPanel()}
       ${this.tellPanel()}
@@ -636,12 +637,12 @@ export class Room {
         : `One quiet notification when ${esc(who.name)} leaves you a question, only while this page isn’t in front of you. Each question is told once, however many of its pages are open.`}</p></div>
       <button class="switch" type="button" role="switch" aria-checked="${on}" data-tell="${on ? 'off' : 'on'}"${denied ? ' disabled' : ''}><span class="knob" aria-hidden="true"></span><span class="vh">Tell me when it asks me something</span></button></div></div>`;
   }
-  currentHours() {
-    if (this.hours) return this.hours;
+  savedHours() {
     const plan = this.ctx().life.schedule || [], at = (k) => plan.find((p) => p.kind === k)?.when;
     const hhmm = (w, d) => (w ? `${String(w.Hour ?? 0).padStart(2, '0')}:${String(w.Minute ?? 0).padStart(2, '0')}` : d);
     return { on: plan.length > 0, mine: hhmm(at('mine'), '08:00'), ours: hhmm(at('ours'), '19:00'), dream: hhmm(at('dream'), '03:30') };
   }
+  currentHours() { return this.hours || this.savedHours(); }
   async saveHours() {
     const h = this.hours;
     if (!h || this.sending || !this.hooks.send) return;

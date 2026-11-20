@@ -35,10 +35,15 @@ def test_authenticated_hour(kind, tmp_path, monkeypatch):
 
     db = tmp_path / "disposable.db"
     import shutil
-    monkeypatch.setenv("MNEMOS_CODEX_BIN", shutil.which("codex") or "")
+    monkeypatch.setenv("MNEMOS_CODEX_BIN", os.environ.get("MNEMOS_TEST_CODEX_BIN") or shutil.which("codex") or "")
     monkeypatch.setenv("CODEX_HOME", os.environ["MNEMOS_TEST_CODEX_LOGIN_HOME"])
     monkeypatch.setenv("MNEMOS_HOUR_MODEL", MODEL)
     monkeypatch.setenv("MNEMOS_LIFE_MNEMOS_BIN", mnemos_command())
+    semantic_cache = os.environ.get("MNEMOS_TEST_HF_HUB_CACHE")
+    if semantic_cache:
+        monkeypatch.setenv("HF_HUB_CACHE", semantic_cache)
+        monkeypatch.setenv("MNEMOS_EMBEDDING_PROVIDER", "local")
+        monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
     rt = MnemosRuntime(db_path=str(db), **SCOPE, use_dedicated_model=False)
     try:
         seed = rt.capture("Disposable ferry exercise. The printed timetable was out of date.",
@@ -56,6 +61,12 @@ def test_authenticated_hour(kind, tmp_path, monkeypatch):
         "ours": "Use mnemos_note to leave a short note for the person about the ferry timetable.",
         "dream": f"Use mnemos_reflect to answer the pending lesson on {target}. Then journal a sentence.",
     }
+    if kind == "dream" and semantic_cache:
+        instructions[kind] = (
+            f"First call mnemos_recall with query {target}. Then call mnemos_recall "
+            "with query 'outdated schedule for a boat departure' to look for the fixture by meaning. "
+            + instructions[kind]
+        )
     words = life.studio_dir(SCOPE["agent_id"]) / "words"
     words.mkdir(parents=True)
     (words / life.WORDS_FILE[kind]).write_text(instructions[kind], encoding="utf-8")
@@ -79,6 +90,14 @@ def test_authenticated_hour(kind, tmp_path, monkeypatch):
     assert shown["id"] == result["id"] and shown["model"] == MODEL and shown["said"]
     if kind == "dream":
         assert question in result["answered"]
+        if semantic_cache:
+            folder = life.hours_dir("codex") / result["id"]
+            events = [json.loads(line) for line in (folder / "stream.jsonl").read_text(encoding="utf-8").splitlines()]
+            recalls = [event["item"] for event in events if event["type"] == "item.completed"
+                       and event["item"].get("tool") == "mnemos_recall"]
+            assert any(item.get("status") == "completed" and "[meaning " in json.dumps(item.get("result"))
+                       for item in recalls), recalls
+            assert "Embedding model ready" in (folder / "phases.log").read_text(encoding="utf-8")
         with sqlite3.connect(db) as conn:
             assert conn.execute("SELECT hour_id, answer_model FROM reflection_queue WHERE id=?",
                                 (question,)).fetchone() == (result["id"], MODEL)
@@ -185,6 +204,10 @@ def test_codex_command_is_scoped_and_discards_ambient_keys(tmp_path, monkeypatch
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://invalid.example")
     monkeypatch.setenv("MNEMOS_DB_PATH", "wrong-store")
+    monkeypatch.setenv("HF_TOKEN", "test-only")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "real-hf-home"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "models"))
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
     assert not ({"OPENAI_API_KEY", "OPENAI_BASE_URL", "MNEMOS_DB_PATH"} & codex_hour.environment(tmp_path).keys())
     for kind in life.HOUR_KINDS:
         cmd = codex_hour.command(kind, "hour-123", tmp_path, tmp_path/"scoped.db", SCOPE, "codex", "mnemos", MODEL)
@@ -192,11 +215,148 @@ def test_codex_command_is_scoped_and_discards_ambient_keys(tmp_path, monkeypatch
         assert set(config["mcp_servers.mnemos.enabled_tools"]) == set(codex_hour.TOOLS[kind])
         assert config["mcp_servers.mnemos.env.MNEMOS_HOUR_ID"] == "hour-123"
         assert config["mcp_servers.mnemos.env.MNEMOS_SHARED_MEMORY"] == "off"
+        assert config["mcp_servers.mnemos.env.HOME"] == str(tmp_path)
+        assert config["mcp_servers.mnemos.env.USERPROFILE"] == str(tmp_path)
+        assert config["mcp_servers.mnemos.env.HF_HUB_CACHE"] == str(tmp_path / "models")
+        assert config["mcp_servers.mnemos.env.HF_HUB_OFFLINE"] == "1"
+        assert config["mcp_servers.mnemos.env.OPENBLAS_NUM_THREADS"] == "2"
+        assert "mcp_servers.mnemos.env.HF_TOKEN" not in config
+        assert "mcp_servers.mnemos.env.HF_HOME" not in config
         assert config["web_search"] == "disabled" and config["approval_policy"] == "never"
         for name in ("shell_tool", "hooks", "apps", "plugins", "browser_use", "computer_use", "multi_agent"):
             assert config["features." + name] is False
         assert cmd[-1] == "-" and "--ignore-user-config" in cmd and "--ignore-rules" in cmd
         assert "--db-path" in config["mcp_servers.mnemos.args"]
+
+
+def test_recall_by_id_does_not_wait_for_native_embedding_startup(tmp_path, monkeypatch):
+    from threading import Event
+
+    from mnemos.simple_runtime import MnemosRuntime
+    from mnemos.store import embedding_index as embeddings
+    from mnemos.store.hour_embeddings import HourLocalModel
+
+    db = str(tmp_path / "memory.db")
+    monkeypatch.setattr(embeddings, "_check_local_deps", lambda: False)
+    seed = MnemosRuntime(db_path=db, **SCOPE, use_dedicated_model=False)
+    target = seed.capture("Stored repair instructions.", signed_as=MODEL).split("Memory ID: ")[1].split()[0]
+    seed.close()
+    import_started, release = Event(), Event()
+
+    def slow_import(self):
+        import_started.set()
+        release.wait(5)
+        self._ready.set()
+
+    monkeypatch.setattr(HourLocalModel, "_serve", slow_import)
+    monkeypatch.setattr(embeddings, "_hour_local_model", None)
+    monkeypatch.setattr(HourLocalModel, "LOAD_SECONDS", 0)
+    loader = embeddings.start_hour_local_model(tmp_path)
+    assert import_started.wait(2)
+    runtime = MnemosRuntime(db_path=db, **SCOPE, use_dedicated_model=False)
+    try:
+        assert "Stored repair instructions." in runtime.recall(target)
+        assert not loader._ready.is_set()
+        runtime.recall("Stored repair instructions")
+        assert "startup exceeded its deadline" in (tmp_path / "phases.log").read_text()
+        assert not loader._ready.is_set()
+    finally:
+        runtime.close()
+        release.set()
+        assert loader._ready.wait(2)
+
+
+def test_native_semantic_indexes_share_one_cold_start(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from mnemos.store import embedding_index as embeddings
+    from mnemos.store.hour_embeddings import HourLocalModel
+
+    class Process:
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+    called, release, stopped = [], Event(), Event()
+
+    def load(self):
+        called.append(self)
+        assert release.wait(3)
+        self._process = Process()
+        self._error = ""
+        self._ready.set()
+        while (request := self._requests.get()) is not None:
+            texts, reply = request
+            reply.put([[0.25] * 384 for _ in texts])
+        stopped.set()
+
+    monkeypatch.setattr(embeddings, "_check_local_deps", lambda: pytest.fail("imported in the MCP server"))
+    monkeypatch.setattr(HourLocalModel, "_serve", load)
+    monkeypatch.setattr(embeddings, "_hour_local_model", None)
+    loader = embeddings.start_hour_local_model(tmp_path)
+    indexes = [embeddings.EmbeddingIndex(provider="local") for _ in range(2)]
+    try:
+        with ThreadPoolExecutor(2) as executor:
+            encodes = [executor.submit(index._embed, "sample") for index in indexes]
+            release.set()
+            assert [len(job.result(3)) for job in encodes] == [384, 384]
+        assert called == [loader]
+    finally:
+        release.set()
+        loader.close()
+        assert stopped.wait(2)
+
+
+def test_native_semantic_scores_without_importing_numpy(monkeypatch):
+    import builtins
+    import struct
+
+    from mnemos.simple_runtime import _idea_similarities
+    from mnemos.store import embedding_index as embeddings
+
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        assert name != "numpy", "the MCP process tried to initialize NumPy"
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(embeddings, "_hour_local_model", object())
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    rows = [("same", struct.pack("2f", 1.0, 0.0), 2),
+            ("perpendicular", struct.pack("2f", 0.0, 1.0), 2)]
+    assert embeddings._similarities([1.0, 0.0], rows) == [("same", 1.0), ("perpendicular", 0.0)]
+    similarities, _, _ = _idea_similarities([[1.0, 0.0], [0.0, 1.0]])
+    assert similarities == [[1.0, 0.0], [0.0, 1.0]]
+
+
+def test_local_embedding_process_receives_cache_without_session_credentials(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mnemos.store import hour_embeddings
+
+    captured = {}
+
+    def launch(argv, **kwargs):
+        captured.update(argv=argv, **kwargs)
+        return SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("cached model unavailable\n"),
+                               poll=lambda: 0, wait=lambda: 0)
+
+    for key in ("CODEX_HOME", "HF_TOKEN", "OPENAI_API_KEY", "MNEMOS_DB_PATH", "PYTHONPATH"):
+        monkeypatch.setenv(key, "excluded")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setattr(hour_embeddings.subprocess, "Popen", launch)
+    worker = hour_embeddings.HourLocalModel(tmp_path)
+    with pytest.raises(RuntimeError, match="cached model unavailable"):
+        worker.get()
+    assert "-I" in captured["argv"]
+    assert captured["cwd"] == tmp_path
+    assert captured["env"]["HF_HUB_CACHE"] == str(tmp_path / "hub")
+    assert captured["env"]["HF_HUB_OFFLINE"] == "1"
+    assert "excluded" not in captured["env"].values()
 
 
 def test_recover_interrupted_hour_only_once(tmp_path):
@@ -257,6 +417,9 @@ def test_codex_first_session_names_the_native_runner(tmp_path):
         rt.close()
 
 def test_codex_dream_uses_local_embeddings_with_a_remote_provider_configured(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from mnemos.core.engram import Engram
     from mnemos.store import embedding_index
 
     choices = []
@@ -267,7 +430,18 @@ def test_codex_dream_uses_local_embeddings_with_a_remote_provider_configured(tmp
 
     monkeypatch.setattr(embedding_index, "EmbeddingIndex", Index)
     monkeypatch.setenv("MNEMOS_EMBEDDING_PROVIDER", "gemini")
-    assert life._rhymes(None, tmp_path / "fixture.db", SCOPE, "", local_only=True) == []
+    db = tmp_path / "fixture.db"
+    from contextlib import closing
+
+    with closing(EngramStore(db)) as store:
+        assert life._rhymes(store, db, SCOPE, "", local_only=True) == []
+        assert choices == []
+        now = datetime.now(timezone.utc)
+        for age in (0, 30):
+            store.save_engram(Engram(content=f"Fixture {age}", created_at=(now - timedelta(days=age)).isoformat(),
+                                    owner_agent_id=SCOPE["agent_id"], person_id=SCOPE["person_id"],
+                                    project_scope=SCOPE["project_scope"], author_kind="agent"))
+        assert life._rhymes(store, db, SCOPE, "", local_only=True) == []
     assert choices == ["local"]
 
 

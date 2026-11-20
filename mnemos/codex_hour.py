@@ -32,11 +32,13 @@ TOOLS = {
 # Built into exec. The only MCP server has no resources or templates, and
 # request_user_input is unavailable in a noninteractive exec session.
 INERT = {"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "request_user_input"}
+PROCESS_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+               "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL", "SYSTEMDRIVE"}
 
 
-def executable() -> str | None:
+def executable(configured: str | None = None) -> str | None:
     """Find the standalone CLI. Windows command wrappers reinterpret TOML as shell text."""
-    command = shutil.which(os.environ.get("MNEMOS_CODEX_BIN") or "codex")
+    command = shutil.which(configured or os.environ.get("MNEMOS_CODEX_BIN") or "codex")
     if command and (os.name != "nt" or Path(command).suffix.lower() == ".exe"):
         return str(Path(command).resolve())
     return None
@@ -50,9 +52,9 @@ def _version(binary: str, modified: int) -> str:
     return result.stdout.strip()
 
 
-def unavailable() -> str:
+def unavailable(configured: str | None = None) -> str:
     """Explain a missing or unverified CLI before an hour is scheduled or launched."""
-    binary = executable()
+    binary = executable(configured) if configured else executable()
     if not binary:
         return "The standalone codex executable was not found."
     try:
@@ -64,16 +66,45 @@ def unavailable() -> str:
 
 def environment(folder: Path) -> dict[str, str]:
     """Keep the native login location while excluding API keys, config and provider overrides."""
-    keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-            "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL", "SYSTEMDRIVE"}
-    env = {k: v for k, v in os.environ.items() if k.upper() in keys}
+    env = {k: v for k, v in os.environ.items() if k.upper() in PROCESS_ENV}
     return dict(env, CODEX_HOME=str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()),
                 CODEX_SQLITE_HOME=str(folder / "state"), HOME=str(folder), USERPROFILE=str(folder))
+
+
+def embedding_cache() -> str:
+    """Resolve only the model cache before the MCP process gets its own home."""
+    for key in ("SENTENCE_TRANSFORMERS_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if value := os.environ.get(key):
+            return str(Path(value).expanduser().resolve())
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache or Path.home() / ".cache").expanduser()
+    hub_home = Path(os.environ.get("HF_HOME") or base / "huggingface").expanduser()
+    cache = hub_home / "hub"
+    if not (xdg_cache or os.environ.get("HF_HOME") or cache.is_dir()):
+        # A host can give Mnemos its own HOME. Its account's model cache may
+        # still be where `mnemos embeddings download` was run.
+        from .setup.scheduler import account_home
+
+        account_cache = account_home() / ".cache" / "huggingface" / "hub"
+        if account_cache.is_dir():
+            cache = account_cache
+    return str(cache.resolve())
+
+
+def phase(folder: Path, message: str) -> None:
+    """Record timings and fixed phase names, never tool arguments or memory."""
+    try:
+        with (folder / "phases.log").open("a", encoding="utf-8") as log:
+            log.write(f"{datetime.now().isoformat(timespec='milliseconds')} {message}\n")
+    except OSError:
+        pass
 
 
 def command(kind: str, hour_id: str, folder: Path, store: Path, scope: dict[str, str],
             binary: str, mnemos: str, model: str) -> list[str]:
     """Build argv without shell interpolation. Scope and the hour are fixed at MCP startup."""
+    from .store.embedding_index import LOCAL_THREADS
+
     workspace = folder / "workspace"
     config = {
         "approval_policy": "never", "web_search": "disabled", "forced_login_method": "chatgpt",
@@ -93,7 +124,11 @@ def command(kind: str, hour_id: str, folder: Path, store: Path, scope: dict[str,
                   "MNEMOS_CODEX_HOUR_GATE": str(folder / "verified-model"), "MNEMOS_DISABLE_DOTENV": "1",
                   "MNEMOS_CODEX_HOUR_KIND": kind, "MNEMOS_LLM_PROVIDER": "off",
                   "MNEMOS_EMBEDDING_PROVIDER": "local", "MNEMOS_SHARED_MEMORY": "off",
-                  "MNEMOS_MAINTENANCE": "inline", "PYTHONUTF8": "1"}
+                  "MNEMOS_MAINTENANCE": "inline", "PYTHONUTF8": "1",
+                  "HF_HUB_CACHE": embedding_cache(), "HF_HUB_OFFLINE": "1",
+                  "HF_HUB_DISABLE_TELEMETRY": "1", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+                  "OMP_NUM_THREADS": str(LOCAL_THREADS), "MKL_NUM_THREADS": str(LOCAL_THREADS),
+                  "OPENBLAS_NUM_THREADS": str(LOCAL_THREADS)}
     config.update({"mcp_servers.mnemos.env." + k: v for k, v in server_env.items()})
     config.update({"features." + name: False for name in DISABLED})
     cmd = [binary, "exec", "--strict-config", "--ignore-user-config", "--ignore-rules",
@@ -233,6 +268,7 @@ def run(kind: str, hour_id: str, folder: Path, store: Path, scope: dict[str, str
     completed = failure = None
     turn_started = False
     failed_tools = set()
+    active_tools = {}
     messages = queue.Queue()
     with (
         (folder / "stderr.txt").open("wb") as err,
@@ -283,6 +319,7 @@ def run(kind: str, hour_id: str, folder: Path, store: Path, scope: dict[str, str
                     if rollout.verified and not record["model"]:
                         atomic_write_text(gate, model)
                         record["model"] = model
+                        phase(folder, "Codex identity and tool surface verified")
                 if eof and proc.poll() is not None:
                     break
                 try:
@@ -306,16 +343,25 @@ def run(kind: str, hour_id: str, folder: Path, store: Path, scope: dict[str, str
                     if not rollout or turn_started:
                         raise ValueError("Unexpected Codex turn start.")
                     turn_started = True
-                elif typ == "item.completed":
+                elif typ in ("item.started", "item.completed"):
                     item = event["item"]
                     if item["type"] == "mcp_tool_call":
                         tool = item["tool"]
                         if item["server"] != "mnemos" or tool not in TOOLS[kind]:
                             raise ValueError("Unexpected tool in Codex execution.")
+                        if typ == "item.started":
+                            active_tools[item["id"]] = time.monotonic()
+                            phase(folder, f"{tool} started")
+                            continue
+                        started = active_tools.pop(item.get("id"), None)
                         if item.get("error") or item.get("status") != "completed" or (item.get("result") or {}).get("isError"):
                             failed_tools.add(tool)
+                            status = "failed"
                         else:
                             failed_tools.discard(tool)
+                            status = "completed"
+                        elapsed = f" after {time.monotonic() - started:.2f}s" if started is not None else ""
+                        phase(folder, f"{tool} {status}{elapsed}")
                 elif typ == "turn.completed":
                     if not turn_started or completed is not None:
                         raise ValueError("Unexpected Codex completion.")

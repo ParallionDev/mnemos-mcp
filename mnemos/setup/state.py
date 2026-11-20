@@ -4,9 +4,9 @@ The first session needs it to tell the person the truth about their memory
 (``MnemosRuntime._onboarding_block``), and doctor shows it: whether Claude
 Code wakes this memory at the start of every session, whether the quiet
 hours are on, and what the person chose when asked about them. Setup writes
-the hooks and the schedule; the one thing kept here is that choice
-(``record_hours_choice``), so a first session doesn't ask what setup already
-did.
+the hooks and the schedule. This file keeps the choice so a first session
+doesn't ask again. On Windows it also keeps the runner settings for
+reenabling the hours from the companion.
 
 Reading setup state does not start a runner or create a memory store.
 """
@@ -149,23 +149,30 @@ def hours_dir(agent_id) -> Path:
     return Path.home() / ".mnemos" / "hours" / agent_id
 
 
+def hours_choice_data(agent_id: str) -> dict:
+    try:
+        kept = json.loads((hours_dir(agent_id) / CHOICE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return kept if isinstance(kept, dict) else {}
+
+
 def hours_choice(agent_id: str) -> str | None:
     """What the person chose when asked about the quiet hours, "yes" or "no",
     or None when no one has asked them."""
-    try:
-        kept = json.loads((hours_dir(agent_id) / CHOICE_FILE).read_text())
-    except (OSError, ValueError):
-        return None
-    choice = kept.get("choice") if isinstance(kept, dict) else None
+    choice = hours_choice_data(agent_id).get("choice")
     return choice if choice in ("yes", "no") else None
 
 
-def record_hours_choice(agent_id: str, choice: str) -> None:
+def record_hours_choice(agent_id: str, choice: str, *, windows_hours: dict | None = None) -> None:
     """Keep what the person chose about the quiet hours. A setup that did
     what they asked never fails over this."""
     from ..file_security import atomic_write_text
 
-    kept = {"choice": choice, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    kept = hours_choice_data(agent_id)
+    kept.update(choice=choice, at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    if windows_hours is not None:
+        kept["windows_hours"] = windows_hours
     try:
         folder = hours_dir(agent_id)
         folder.mkdir(parents=True, exist_ok=True)
